@@ -110,6 +110,7 @@ class AnkebakStateStore:
         configure_connection(connection)
         try:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 if new_database:
                     ensure_storage_metadata(connection, role="backup_state")
                 else:

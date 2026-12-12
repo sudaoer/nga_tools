@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import os
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import batched, chain
 from pathlib import Path
 from typing import Optional
 
@@ -45,7 +46,7 @@ def verify_downloaded_images(tid: int, aid: Optional[int]) -> None:
         thread_folder = Path(get_folder(tid, aid, create=False))
         image_paths = _list_thread_referenced_image_paths(tid, aid, thread_folder)
     with time_section("图片校验"):
-        result = _verify_image_paths(str(thread_folder), image_paths)
+        result = _verify_image_paths(str(thread_folder), image_paths, len(image_paths))
     report_info(
         f"帖子图片校验完成：引用图片{result.total}张，"
         f"删除{result.removed}个损坏文件。"
@@ -152,60 +153,45 @@ def _list_thread_referenced_image_paths(
 
 def _verify_images_in_folder(folder_images: str) -> ImageVerifyResult:
     image_files = list_files_in_folder(folder_images)
-    report_info(f"已下载图片文件数：{len(image_files)}")
-    if not image_files:
-        return ImageVerifyResult(folder=folder_images, total=0, removed=0)
-
-    worker_count = _image_verify_worker_count(len(image_files))
-    report_info(f"并行校验worker数：{worker_count}")
-
-    image_tasks = [(folder_images, image_file) for image_file in image_files]
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        results = list(executor.map(_verify_image_file_task, image_tasks))
-
-    removed_count = 0
-    for result in results:
-        if result.error is None:
-            continue
-        report_warning(
-            WarningCategory.IMAGE_PROCESSING,
-            f"图片文件损坏或无法打开：{result.image_file}，错误信息：{result.error}"
-        )
-        if result.removed:
-            removed_count += 1
-
-    return ImageVerifyResult(
-        folder=folder_images,
-        total=len(image_files),
-        removed=removed_count,
+    folder = Path(folder_images)
+    return _verify_image_paths(
+        folder_images, (folder / name for name in image_files), len(image_files)
     )
 
 
-def _verify_image_paths(folder_label: str, image_paths: list[Path]) -> ImageVerifyResult:
-    report_info(f"已下载图片文件数：{len(image_paths)}")
-    if not image_paths:
+def _verify_image_paths(
+    folder_label: str,
+    image_paths: Iterable[Path],
+    total: int,
+) -> ImageVerifyResult:
+    report_info(f"已下载图片文件数：{total}")
+    if not total:
         return ImageVerifyResult(folder=folder_label, total=0, removed=0)
 
-    worker_count = _image_verify_worker_count(len(image_paths))
+    worker_count = _image_verify_worker_count(total)
     report_info(f"并行校验worker数：{worker_count}")
 
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        results = list(executor.map(_verify_image_path, image_paths))
-
     removed_count = 0
-    for result in results:
-        if result.error is None:
-            continue
-        report_warning(
-            WarningCategory.IMAGE_PROCESSING,
-            f"图片文件损坏或无法打开：{result.image_file}，错误信息：{result.error}"
+    batch_size = min(16, max(1, total // (worker_count * 4)))
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        results = executor.map(
+            _verify_image_batch,
+            batched(image_paths, batch_size),
+            buffersize=worker_count * 2,
         )
-        if result.removed:
-            removed_count += 1
+        for result in chain.from_iterable(results):
+            if result.error is None:
+                continue
+            report_warning(
+                WarningCategory.IMAGE_PROCESSING,
+                f"图片文件损坏或无法打开：{result.image_file}，错误信息：{result.error}"
+            )
+            if result.removed:
+                removed_count += 1
 
     return ImageVerifyResult(
         folder=folder_label,
-        total=len(image_paths),
+        total=total,
         removed=removed_count,
     )
 
@@ -214,9 +200,8 @@ def _image_verify_worker_count(image_count: int) -> int:
     return max(1, min(32, image_count))
 
 
-def _verify_image_file(folder_images: str, image_file: str) -> ImageFileVerifyResult:
-    image_path = os.path.join(folder_images, image_file)
-    return _verify_image_path(Path(image_path))
+def _verify_image_batch(paths: tuple[Path, ...]) -> list[ImageFileVerifyResult]:
+    return [_verify_image_path(path) for path in paths]
 
 
 def _verify_image_path(image_path: Path) -> ImageFileVerifyResult:
@@ -237,8 +222,3 @@ def _verify_image_path(image_path: Path) -> ImageFileVerifyResult:
         removed=False,
         error=None,
     )
-
-
-def _verify_image_file_task(task: tuple[str, str]) -> ImageFileVerifyResult:
-    folder_images, image_file = task
-    return _verify_image_file(folder_images, image_file)

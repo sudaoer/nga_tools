@@ -37,8 +37,10 @@ def isolate_default_output_dir(
     app_config = _test_app_config(tmp_path)
 
     paths._CREATED_FOLDERS.clear()
+    config._get_default_config.cache_clear()
     monkeypatch.setattr(config, "load_config", lambda *args, **kwargs: app_config)
     try:
         yield
     finally:
+        config._get_default_config.cache_clear()
         paths._CREATED_FOLDERS.clear()

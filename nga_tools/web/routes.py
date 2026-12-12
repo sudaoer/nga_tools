@@ -61,7 +61,6 @@ from nga_tools.web.post_data import (
     select_post_version,
 )
 from nga_tools.web.server_state import (
-    PostVersionThreadCache,
     ThreadSummaryCache,
     ViewerContext,
 )
@@ -119,13 +118,13 @@ def _list_threads_sync(
 
 def _list_post_version_threads_sync(
     output_dir: Path,
-    cache: PostVersionThreadCache,
+    cache: ThreadSummaryCache,
     detail: ThreadSummaryDetail,
     refresh: bool,
     *,
     multi_version_only: bool,
 ) -> PostVersionThreadSummariesResult:
-    items = cache.read(
+    items = cache.read_post_version_threads(
         output_dir,
         load_thread_metadata(),
         detail=detail,
@@ -254,7 +253,7 @@ async def list_post_version_threads(
     return await run_in_threadpool(
         _list_post_version_threads_sync,
         context.output_dir,
-        context.post_version_thread_cache,
+        context.thread_summary_cache,
         detail,
         refresh,
         multi_version_only=multi_version_only,

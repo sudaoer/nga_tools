@@ -13,6 +13,28 @@ from nga_tools.core.download_types import (
 )
 
 
+def media_processing_failure(
+    download: DownloadFileResult,
+    *,
+    save_path: str,
+    error: BaseException,
+    failure_kind: DownloadFailureKind,
+) -> DownloadFileResult:
+    failure: DownloadFileResult = {
+        "url": download["url"],
+        "save_path": save_path,
+        "success": False,
+        "error": str(error),
+        "failure_kind": failure_kind,
+    }
+    if "http_status" in download:
+        failure["http_status"] = download["http_status"]
+    if "content_type" in download:
+        failure["content_type"] = download["content_type"]
+        failure["error"] = f"{error}（Content-Type={download['content_type']}）"
+    return failure
+
+
 def _configured_download_concurrency(resource_kind: _DownloadResourceKind) -> int:
     if resource_kind == "audio":
         return network_limits.get_audio_concurrency()

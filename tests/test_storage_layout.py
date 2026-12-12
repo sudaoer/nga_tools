@@ -9,13 +9,15 @@ from unittest.mock import patch
 
 import pytest
 
-from nga_tools.backup import image_index, image_validation_store
+from nga_tools.backup import audio_store, image_index, image_validation_store
 from nga_tools.backup.archive_schema import ARCHIVE_SCHEMA_VERSION
 from nga_tools.backup.archive_cache_store import PostImageReferenceCacheEntry
 from nga_tools.backup.archive_store import ThreadArchiveStore
 from nga_tools.backup.processing_state import ArchiveChangeState, ImageReferenceState
+from nga_tools.forum.ankebak_state import AnkebakStateStore
 from nga_tools.storage import (
     STORAGE_LAYOUT_VERSION,
+    StorageRole,
     UnsupportedStorageFormatError,
     ensure_storage_metadata,
     read_storage_metadata,
@@ -35,6 +37,58 @@ def _table_names(path: Path) -> set[str]:
             )
             if isinstance(row[0], str)
         }
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "archive_data", "archive_state", "archive_cache",
+        "image_index", "image_cache", "audio_index", "backup_state",
+    ],
+)
+def test_failed_schema_repair_rolls_back_all_ddl(
+    tmp_path: Path, role: StorageRole,
+) -> None:
+    store = ThreadArchiveStore(tmp_path)
+    source_store_id = None
+    if role in ("archive_state", "archive_cache"):
+        store.ensure_schema()
+        source_store_id = store.archive_store_id()
+    path = store.db_path if role == "archive_data" else tmp_path / f"{role}.sqlite3"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        metadata = ensure_storage_metadata(
+            connection, role=role, source_store_id=source_store_id
+        )
+        if role == "archive_data":
+            connection.execute(f"PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}")
+        connection.execute("CREATE TABLE extra (value TEXT)")
+        connection.execute("INSERT INTO extra VALUES ('保留')")
+        before = connection.execute("SELECT * FROM sqlite_schema").fetchall()
+
+    with pytest.raises(UnsupportedStorageFormatError, match="extra"):
+        if role == "archive_data":
+            store.ensure_schema()
+        elif role == "archive_state":
+            store.state.ensure_schema()
+        elif role == "archive_cache":
+            store.cache.ensure_schema()
+        elif role == "image_index":
+            image_index.ImageIndexStore(tmp_path)._initialize()
+        elif role == "image_cache":
+            with patch.object(
+                image_validation_store, "_configured_output_root", return_value=tmp_path
+            ):
+                image_validation_store._initialize_image_cache()
+        elif role == "audio_index":
+            audio_store.ensure_audio_index(tmp_path)
+        else:
+            with closing(AnkebakStateStore(path)._open_write_connection()):
+                pass
+
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT * FROM sqlite_schema").fetchall() == before
+        assert read_storage_metadata(connection) == metadata
+        assert connection.execute("SELECT * FROM extra").fetchall() == [("保留",)]
 
 
 def test_thread_databases_have_disjoint_roles_and_source_binding(

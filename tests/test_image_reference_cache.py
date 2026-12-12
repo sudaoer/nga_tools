@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from nga_tools.backup.archive_store import ThreadArchiveStore
+from nga_tools.backup.archive_cache_store import PostImageReferenceCacheEntry
 from nga_tools.backup.floor_map import FloorLabels
 from nga_tools.backup.image_pipeline import parse_post_htmls_for_images
 from nga_tools.backup.image_reference_cache import (
@@ -81,6 +82,31 @@ def test_unchanged_records_reuse_cached_references_without_parsing(
     assert second.cache_hit_count == 1
     assert second.cache_miss_lous == frozenset()
     assert parser_mock.call_count == 1
+
+
+def test_old_empty_cache_does_not_hide_new_domain_image(tmp_path: Path) -> None:
+    store = ThreadArchiveStore(tmp_path / "thread")
+    store.ensure_schema()
+    image_url = _image_url("photo").replace("img.nga.178.com", "img.nga.cn")
+    record = _post_record(f"[img]{image_url}[/img]")
+    with patch("nga_tools.backup.image_reference_cache.IMAGE_REFERENCE_EXTRACTOR_VERSION", 2):
+        old_key = image_reference_cache_key(record)
+    store.cache.upsert_post_image_reference_cache(
+        [
+            PostImageReferenceCacheEntry(
+                cache_key=old_key,
+                source_hash=record["source_hash"],
+                extractor_version=2,
+                references_json="[]",
+            )
+        ]
+    )
+    result = collect_image_download_tasks_for_records(
+        store, [record], FloorLabels.plain()
+    )
+    assert result.tasks == [{"url": image_url}]
+    assert result.cache_miss_count == 1
+    assert result.manifest_posts[0].cache_key != old_key
 
 
 def test_cached_invalid_reference_reemits_same_warning(tmp_path: Path) -> None:

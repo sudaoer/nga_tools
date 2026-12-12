@@ -20,6 +20,8 @@ DownloadFailureKind = Literal[
     "connection",
     "payload",
     "unexpected_download",
+    "image_validation",
+    "image_index",
     "image_store",
     "audio_store",
     "audio_validation",
@@ -33,6 +35,8 @@ DOWNLOAD_FAILURE_KINDS: frozenset[DownloadFailureKind] = frozenset(
         "connection",
         "payload",
         "unexpected_download",
+        "image_validation",
+        "image_index",
         "image_store",
         "audio_store",
         "audio_validation",
@@ -47,6 +51,7 @@ class DownloadFileResult(TypedDict):
     error: NotRequired[str]
     failure_kind: NotRequired[DownloadFailureKind]
     http_status: NotRequired[int]
+    content_type: NotRequired[str]
     content_sha256: NotRequired[str]
     content_bytes: NotRequired[int]
 

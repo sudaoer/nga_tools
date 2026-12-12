@@ -367,6 +367,33 @@ class ThreadArchiveStoreTest:
             5: None,
         }
 
+    def test_gap_queries_prefer_latest_observation_then_version_id(
+        self, tmp_path: Path
+    ) -> None:
+        store = ThreadArchiveStore(tmp_path)
+        for pid, day in ((103, 2), (104, 2), (105, 1)):
+            store.ingest.upsert_page(
+                1,
+                {
+                    "totalPage": 1,
+                    "result": [{
+                        "lou": 3,
+                        "pid": pid,
+                        "content": str(pid),
+                        "author": {"uid": -1, "username": "匿名"},
+                        "postdate": pid,
+                    }],
+                },
+                observed_at=f"2026-07-{day:02d}T00:00:00+00:00",
+            )
+        store.floor_maps.replace_floor_map(
+            _stored_floor_map([{"pid": None, "author_lou": 3, "original_lou": 18}])
+        )
+        assert store.posts.read_next_postdates_after_lous([2, 2, 3]) == {2: 104, 3: None}
+        assert store.floor_maps.read_repairable_recovered_missing_floor_entries() == {
+            3: (18, 104)
+        }
+
     def test_schema_rejects_legacy_latest_post_index_without_mutating_it(self) -> None:
         with TemporaryDirectory() as temp_dir_name:
             store = ThreadArchiveStore(Path(temp_dir_name))

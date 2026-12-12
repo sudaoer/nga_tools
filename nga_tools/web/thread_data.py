@@ -3,10 +3,11 @@ from __future__ import annotations
 import datetime
 import re
 import sqlite3
+import stat
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Optional, TypedDict, cast
+from typing import Literal, NamedTuple, Optional, TypedDict, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import nga_tools.config as config
@@ -81,7 +82,42 @@ class ArchiveStats:
     max_lou: Optional[int]
     page_count: int
     author_updated_at: Optional[PostDate]
+    multi_version_floor_count: int
 
+
+class _FileStamp(NamedTuple):
+    inode: int
+    changed_ns: int
+    modified_ns: int
+    size: int
+
+
+def _file_stamp(path: Path) -> _FileStamp | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return _FileStamp(info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+
+
+@dataclass(slots=True)
+class CachedArchiveStats:
+    database: _FileStamp
+    wal: _FileStamp | None
+    stats: ArchiveStats | None = None
+    multi_version_floor_count: int | None = None
+    metadata: ThreadConfig | None = None
+    warnings: _FileStamp | None = None
+    summary: ThreadSummary | None = None
+
+    def matches(self, database: _FileStamp, wal: _FileStamp | None) -> bool:
+        # 只读连接创建的空 WAL 只影响显示的更新时间。
+        return self.database == database and (
+            self.wal == wal
+            or ((self.wal is None or not self.wal.size) and (wal is None or not wal.size))
+        )
 
 
 class ThreadNotFoundError(WebNotFound):
@@ -165,166 +201,80 @@ def _metadata_name(metadata: Optional[ThreadConfig]) -> Optional[str]:
 
 
 def _read_archive_stats(db_path: Path) -> ArchiveStats:
-    latest_cte = """
-        WITH latest AS (
-            SELECT
-                post_versions.lou,
-                post_latest_metadata.postdate_json,
-                ROW_NUMBER() OVER (
-                    PARTITION BY post_versions.lou
-                    ORDER BY post_versions.last_seen_at DESC, post_versions.id DESC
-                ) AS row_number
-            FROM post_versions
-            LEFT JOIN post_latest_metadata
-                ON post_latest_metadata.pid = post_versions.pid
-                AND post_latest_metadata.lou = post_versions.lou
-        )
-    """
     with closing(open_readonly_connection(db_path)) as connection:
         require_current_archive_schema(connection, db_path)
-        post_row = cast(
-            tuple[int, Optional[int], Optional[int]],
+        stats = cast(
+            tuple[int, int | None, int | None, int, int, int, int, int],
             connection.execute(
                 """
-                WITH latest AS (
+                WITH ranked AS (
                     SELECT
                         lou,
+                        word_count_version = :version AS counted,
+                        word_count_chinese_with_punctuation >= :min_chars AS body,
+                        word_count_chinese_chars,
+                        word_count_chinese_with_punctuation,
                         ROW_NUMBER() OVER (
-                            PARTITION BY lou
-                            ORDER BY last_seen_at DESC, id DESC
-                        ) AS row_number
+                            PARTITION BY lou ORDER BY last_seen_at DESC, id DESC
+                        ) AS position
                     FROM post_versions
                 )
-                SELECT COUNT(*), MIN(lou), MAX(lou)
-                FROM latest
-                WHERE row_number = 1
-                """
+                SELECT
+                    COUNT(*) FILTER (WHERE position = 1),
+                    MIN(lou),
+                    MAX(lou),
+                    COUNT(*) FILTER (WHERE position = 2),
+                    COUNT(*) FILTER (WHERE position = 1 AND counted),
+                    COUNT(*) FILTER (WHERE position = 1 AND counted AND body),
+                    COALESCE(SUM(word_count_chinese_chars)
+                        FILTER (WHERE position = 1 AND counted AND body), 0),
+                    COALESCE(SUM(word_count_chinese_with_punctuation)
+                        FILTER (WHERE position = 1 AND counted AND body), 0)
+                FROM ranked
+                """,
+                {"version": WORD_COUNT_VERSION, "min_chars": DEFAULT_MIN_BODY_CHARS},
             ).fetchone(),
         )
-        latest_post_row = cast(
-            Optional[tuple[Optional[str]]],
+        post_count, min_lou, max_lou, multi_count, counted, body_count, chars, words = stats
+        latest_post = cast(
+            tuple[str | None] | None,
             connection.execute(
-                f"""
-                {latest_cte}
-                SELECT postdate_json
-                FROM latest
-                WHERE row_number = 1
-                ORDER BY lou DESC
-                LIMIT 1
                 """
+                SELECT m.postdate_json
+                FROM post_versions AS p
+                LEFT JOIN post_latest_metadata AS m ON m.pid = p.pid AND m.lou = p.lou
+                WHERE p.lou = ?
+                ORDER BY p.last_seen_at DESC, p.id DESC
+                LIMIT 1
+                """,
+                (max_lou,),
             ).fetchone(),
         )
-        page_row = cast(
+        page_count = cast(
             tuple[int],
             connection.execute("SELECT COUNT(*) FROM archive_pages").fetchone(),
-        )
-        body_word_count: Optional[int] = None
-        body_chinese_char_count: Optional[int] = None
-        body_word_post_count: Optional[int] = None
-        word_row = cast(
-            tuple[int, int, int, int],
-            connection.execute(
-                    """
-                    WITH latest AS (
-                        SELECT
-                            word_count_version,
-                            word_count_chinese_chars,
-                            word_count_chinese_with_punctuation,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY lou
-                                ORDER BY last_seen_at DESC, id DESC
-                            ) AS row_number
-                        FROM post_versions
-                    )
-                    SELECT
-                        COALESCE(
-                            SUM(
-                                CASE
-                                    WHEN word_count_version = ?
-                                    THEN 1
-                                    ELSE 0
-                                END
-                            ),
-                            0
-                        ),
-                        COALESCE(
-                            SUM(
-                                CASE
-                                    WHEN word_count_version = ?
-                                        AND word_count_chinese_with_punctuation >= ?
-                                    THEN 1
-                                    ELSE 0
-                                END
-                            ),
-                            0
-                        ),
-                        COALESCE(
-                            SUM(
-                                CASE
-                                    WHEN word_count_version = ?
-                                        AND word_count_chinese_with_punctuation >= ?
-                                    THEN word_count_chinese_chars
-                                    ELSE 0
-                                END
-                            ),
-                            0
-                        ),
-                        COALESCE(
-                            SUM(
-                                CASE
-                                    WHEN word_count_version = ?
-                                        AND word_count_chinese_with_punctuation >= ?
-                                    THEN word_count_chinese_with_punctuation
-                                    ELSE 0
-                                END
-                            ),
-                            0
-                        )
-                    FROM latest
-                    WHERE row_number = 1
-                    """,
-                    (
-                        WORD_COUNT_VERSION,
-                        WORD_COUNT_VERSION,
-                        DEFAULT_MIN_BODY_CHARS,
-                        WORD_COUNT_VERSION,
-                        DEFAULT_MIN_BODY_CHARS,
-                        WORD_COUNT_VERSION,
-                        DEFAULT_MIN_BODY_CHARS,
-                    ),
-            ).fetchone(),
-        )
-        if word_row[0] == post_row[0]:
-            body_word_post_count = word_row[1]
-            body_chinese_char_count = word_row[2]
-            body_word_count = word_row[3]
-
-    author_updated_at: Optional[PostDate] = None
-    if latest_post_row is not None:
-        author_updated_at = postdate_from_json(latest_post_row[0])
+        )[0]
 
     return ArchiveStats(
-        post_count=post_row[0],
-        body_word_count=body_word_count,
-        body_chinese_char_count=body_chinese_char_count,
-        body_word_post_count=body_word_post_count,
-        min_lou=post_row[1],
-        max_lou=post_row[2],
-        page_count=page_row[0],
-        author_updated_at=author_updated_at,
+        post_count=post_count,
+        body_word_count=words if counted == post_count else None,
+        body_chinese_char_count=chars if counted == post_count else None,
+        body_word_post_count=body_count if counted == post_count else None,
+        min_lou=min_lou,
+        max_lou=max_lou,
+        page_count=page_count,
+        author_updated_at=postdate_from_json(latest_post[0]) if latest_post else None,
+        multi_version_floor_count=multi_count,
     )
 
 
-
-def _latest_mtime(paths: list[Path]) -> Optional[str]:
-    timestamps = [path.stat().st_mtime for path in paths if path.exists()]
-    if not timestamps:
+def _latest_mtime(*files: _FileStamp | None) -> Optional[str]:
+    latest = max((f.modified_ns for f in files if f is not None), default=None)
+    if latest is None:
         return None
     return datetime.datetime.fromtimestamp(
-        max(timestamps),
-        datetime.timezone.utc,
+        latest / 1_000_000_000, datetime.timezone.utc
     ).isoformat()
-
 
 
 def _link_with_authorid(link: str, tid: int, aid: int) -> str:
@@ -374,6 +324,7 @@ def _thread_summary_for_folder(
     metadata: Optional[ThreadConfig],
     *,
     detail: ThreadSummaryDetail = "full",
+    cache: dict[Path, CachedArchiveStats] | None = None,
 ) -> Optional[ThreadSummary]:
     parsed = parse_thread_dir_name(thread_folder.name)
     if parsed is None:
@@ -381,8 +332,25 @@ def _thread_summary_for_folder(
 
     tid, aid, raw_aid_key = parsed
     db_path = thread_folder / ARCHIVE_DB_FILENAME
-    warnings_path = thread_folder / "warnings.log"
-    has_warnings = warnings_path.is_file()
+    wal_path = Path(str(db_path) + "-wal")
+    database = _file_stamp(db_path)
+    wal = _file_stamp(wal_path)
+    warnings = _file_stamp(thread_folder / "warnings.log")
+    cached = None
+    if cache is not None and database is not None:
+        cached = cache.get(thread_folder)
+        if cached is None or not cached.matches(database, wal):
+            cached = CachedArchiveStats(database, wal)
+            cache[thread_folder] = cached
+        elif (
+            detail == "full"
+            and cached.summary is not None
+            and cached.wal == wal
+            and cached.metadata == metadata
+            and cached.warnings == warnings
+        ):
+            return cached.summary.copy()
+
     status: ThreadStatus = "invalid"
     message: Optional[str] = None
     stats_loaded = False
@@ -395,12 +363,21 @@ def _thread_summary_for_folder(
     page_count: Optional[int] = None
     author_updated_at: Optional[PostDate] = None
 
-    if db_path.is_file():
+    if database is not None:
         if detail == "light":
             status = "ready"
         else:
             try:
-                stats = _read_archive_stats(db_path)
+                stats = cached.stats if cached is not None else None
+                if stats is None:
+                    stats = _read_archive_stats(db_path)
+                    if wal is None:
+                        created = _file_stamp(wal_path)
+                        if created is not None and created.size == 0:
+                            wal = created
+                    if cached is not None:
+                        cached.stats = stats
+                        cached.multi_version_floor_count = stats.multi_version_floor_count
                 stats_loaded = True
                 post_count = stats.post_count
                 body_word_count = stats.body_word_count
@@ -420,15 +397,7 @@ def _thread_summary_for_folder(
         status = "invalid"
         message = "未找到archive.sqlite3。"
 
-    updated_at = _latest_mtime(
-        [
-            db_path,
-            Path(str(db_path) + "-wal"),
-            warnings_path,
-        ]
-    )
-
-    return {
+    summary: ThreadSummary = {
         "tid": tid,
         "aid": aid,
         "aidKey": raw_aid_key,
@@ -450,10 +419,16 @@ def _thread_summary_for_folder(
         "minLou": min_lou,
         "maxLou": max_lou,
         "pageCount": page_count,
-        "updatedAt": updated_at,
+        "updatedAt": _latest_mtime(database, wal, warnings),
         "authorUpdatedAt": author_updated_at,
-        "hasWarnings": has_warnings,
+        "hasWarnings": warnings is not None,
     }
+    if cached is not None and stats_loaded:
+        cached.wal = wal
+        cached.summary = summary.copy()
+        cached.metadata = metadata.copy() if metadata is not None else None
+        cached.warnings = warnings
+    return summary
 
 
 
@@ -462,9 +437,13 @@ def scan_thread_summaries(
     metadata_by_key: dict[tuple[int, str], ThreadConfig],
     *,
     detail: ThreadSummaryDetail = "full",
+    cache: dict[Path, CachedArchiveStats] | None = None,
 ) -> list[ThreadSummary]:
     if not output_dir.is_dir():
+        if cache is not None:
+            cache.clear()
         return []
+    active: set[Path] = set()
 
     summaries: list[ThreadSummary] = []
     for thread_folder in sorted(output_dir.iterdir(), key=lambda path: path.name):
@@ -478,10 +457,16 @@ def scan_thread_summaries(
             thread_folder,
             metadata_by_key.get((tid, raw_aid_key)),
             detail=detail,
+            cache=cache,
         )
         if summary is not None:
             summaries.append(summary)
+            if cache is not None and summary["status"] == "ready":
+                active.add(thread_folder)
 
+    if cache is not None:
+        for path in cache.keys() - active:
+            del cache[path]
     return sorted(
         summaries,
         key=lambda item: (item["updatedAt"] or "", item["dirName"]),
@@ -490,10 +475,10 @@ def scan_thread_summaries(
 
 
 
-def _read_multi_version_floor_count(thread_folder: Path) -> int:
+def _read_multi_version_floor_count(thread_folder: Path) -> int | None:
     archive_db_path = thread_folder / ARCHIVE_DB_FILENAME
     if not archive_db_path.is_file():
-        return 0
+        return None
     try:
         with closing(open_readonly_connection(archive_db_path)) as connection:
             row = connection.execute(
@@ -508,9 +493,9 @@ def _read_multi_version_floor_count(thread_folder: Path) -> int:
                 """
             ).fetchone()
     except sqlite3.Error:
-        return 0
+        return None
     if row is None or type(row[0]) is not int:
-        return 0
+        return None
     return row[0]
 
 
@@ -521,13 +506,25 @@ def read_post_version_thread_summaries(
     *,
     multi_version_only: bool = False,
     detail: ThreadSummaryDetail = "full",
+    cache: dict[Path, CachedArchiveStats] | None = None,
 ) -> PostVersionThreadSummariesResult:
     items: list[PostVersionThreadSummary] = []
-    for summary in scan_thread_summaries(output_dir, metadata_by_key, detail=detail):
+    if cache is None:
+        cache = {}
+    for summary in scan_thread_summaries(
+        output_dir, metadata_by_key, detail=detail, cache=cache
+    ):
         if summary["status"] != "ready":
             continue
         thread_folder = output_dir / summary["dirName"]
-        multi_version_floor_count = _read_multi_version_floor_count(thread_folder)
+        cached = cache.get(thread_folder)
+        multi_version_floor_count = cached.multi_version_floor_count if cached else None
+        if multi_version_floor_count is None:
+            multi_version_floor_count = _read_multi_version_floor_count(thread_folder)
+            if cached is not None:
+                cached.multi_version_floor_count = multi_version_floor_count
+            if multi_version_floor_count is None:
+                multi_version_floor_count = 0
         if multi_version_only and multi_version_floor_count == 0:
             continue
         item = cast(PostVersionThreadSummary, dict(summary))

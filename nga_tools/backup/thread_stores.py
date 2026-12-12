@@ -227,6 +227,7 @@ class ThreadArchiveStateStore:
             if self._schema_initialized_for != source_store_id:
                 try:
                     with connection:
+                        connection.execute("BEGIN IMMEDIATE")
                         if new_database:
                             ensure_storage_metadata(
                                 connection,
@@ -440,6 +441,7 @@ class ThreadArchiveCacheStore:
             if self._schema_initialized_for != source_store_id:
                 try:
                     with connection:
+                        connection.execute("BEGIN IMMEDIATE")
                         if new_database:
                             ensure_storage_metadata(
                                 connection,

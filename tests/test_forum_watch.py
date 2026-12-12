@@ -1065,6 +1065,24 @@ class ForumThreadStoreTest:
             ).fetchone()
         assert missing_fid_table is None
 
+    def test_failed_page_batch_rolls_back_new_fid_table(self, tmp_path: Path) -> None:
+        store = ForumThreadStore(tmp_path / "forum_threads.sqlite3")
+        store.upsert_threads(784, [_thread(tid=101)])
+
+        def pages() -> Iterable[list[ForumThread]]:
+            yield [_thread(fid=859, tid=102)]
+            raise RuntimeError("分页读取失败")
+
+        with pytest.raises(RuntimeError, match="分页读取失败"):
+            store.upsert_fid_pages_atomically(859, pages())
+
+        assert store.existing_tids(784) == {101}
+        with closing(sqlite3.connect(store.db_path)) as connection:
+            assert connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = ?",
+                (forum_thread_table_name(859),),
+            ).fetchone() is None
+
     def test_schema_validation_is_cached_across_connections_and_instances(
         self,
         tmp_path: Path,

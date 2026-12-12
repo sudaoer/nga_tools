@@ -347,22 +347,22 @@ class ArchivePostRepository(ArchiveRepository):
                 tuple[int, Optional[int]],
                 connection.execute(
                     """
-                    WITH latest AS (
-                        SELECT
-                            lou,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY lou
-                                ORDER BY last_seen_at DESC, id DESC
-                            ) AS row_number
-                        FROM post_versions
-                    )
                     SELECT COUNT(*), MAX(lou)
-                    FROM latest
-                    WHERE row_number = 1
+                    FROM (SELECT DISTINCT lou FROM post_versions)
                     """
                 ).fetchone(),
             )
         return ArchiveEffectivePostStats(post_count=row[0], max_lou=row[1])
+
+    def read_effective_post_lous(self) -> list[int]:
+        self.require_exists()
+        with self._read_connection() as connection:
+            return [
+                row[0]
+                for row in connection.execute(
+                    "SELECT DISTINCT lou FROM post_versions ORDER BY lou"
+                )
+            ]
 
     def read_effective_post_record_summaries(self) -> list[PostRecord]:
         self.require_exists()
@@ -686,18 +686,10 @@ class ArchivePostRepository(ArchiveRepository):
                         """
                         SELECT latest.lou, metadata.postdate_json
                         FROM (
-                            SELECT id, lou, pid
-                            FROM (
-                                SELECT id, lou, pid,
-                                    ROW_NUMBER() OVER (
-                                        PARTITION BY lou
-                                        ORDER BY last_seen_at DESC, id DESC
-                                    ) AS row_number
-                                FROM post_versions
-                                WHERE lou > ?
-                            )
-                            WHERE row_number = 1
-                            ORDER BY lou
+                            SELECT lou, pid
+                            FROM post_versions
+                            WHERE lou > ?
+                            ORDER BY lou, last_seen_at DESC, id DESC
                             LIMIT 1
                         ) AS latest
                         LEFT JOIN post_latest_metadata AS metadata

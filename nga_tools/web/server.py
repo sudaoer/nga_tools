@@ -43,7 +43,6 @@ from nga_tools.web.server_state import (
     DatabaseSummaryCache,
     ImageUsageCache,
     PostVersionSelectionLocks,
-    PostVersionThreadCache,
     ThreadSummaryCache,
     ViewerContext,
 )
@@ -62,7 +61,6 @@ def create_app(
         static_dir=Path(DEFAULT_WEB_STATIC_DIR) if static_dir is None else static_dir,
         post_version_selection_locks=PostVersionSelectionLocks(),
         thread_summary_cache=ThreadSummaryCache(),
-        post_version_thread_cache=PostVersionThreadCache(),
         database_summary_cache=DatabaseSummaryCache(),
         database_schema_cache=DatabaseSchemaCache(),
         image_usage_cache=ImageUsageCache(),

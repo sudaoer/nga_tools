@@ -18,6 +18,7 @@ from nga_tools.storage import ensure_storage_metadata, require_storage_metadata
 from nga_tools.storage.schema import require_exact_columns, require_table_names
 
 IMAGE_CACHE_FILENAME = "image_cache.sqlite3"
+_JPEG_VALIDATION_VERSION = 1
 _IMAGE_CACHE_COLUMNS = (
     ("relative_path", "TEXT"),
     ("size", "INTEGER"),
@@ -64,6 +65,11 @@ def require_current_image_cache(
     )
 
 
+def _uses_legacy_jpeg_validation(connection: sqlite3.Connection) -> bool:
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    return version < _JPEG_VALIDATION_VERSION
+
+
 def _initialize_image_cache() -> Path:
     db_path = image_cache_path().resolve()
     with _IMAGE_CACHE_LOCK:
@@ -77,6 +83,7 @@ def _initialize_image_cache() -> Path:
         ) as connection:
             configure_connection(connection)
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 if new_database:
                     ensure_storage_metadata(connection, role="image_cache")
                 else:
@@ -93,6 +100,15 @@ def _initialize_image_cache() -> Path:
                     """
                 )
                 require_current_image_cache(connection, db_path)
+                if _uses_legacy_jpeg_validation(connection):
+                    connection.execute(
+                        """
+                        DELETE FROM image_validation_cache
+                        WHERE lower(relative_path) LIKE '%.jpg'
+                           OR lower(relative_path) LIKE '%.jpeg'
+                        """
+                    )
+                    connection.execute(f"PRAGMA user_version = {_JPEG_VALIDATION_VERSION}")
         _INITIALIZED_IMAGE_CACHE_PATHS.add(db_path)
     return db_path
 
@@ -153,6 +169,7 @@ def load_persistent_validation_cache(
     entries: dict[str, tuple[int, int, bool]] = {}
     try:
         with closing(_connect_image_cache_readonly()) as connection:
+            legacy_jpeg = _uses_legacy_jpeg_validation(connection)
             for chunk in iter_in_clause_chunks(sorted_paths):
                 placeholders = ",".join("?" for _ in chunk)
                 rows = connection.execute(
@@ -167,6 +184,7 @@ def load_persistent_validation_cache(
                     if (
                         isinstance(path, str)
                         and path in canonical_by_storage_key
+                        and not (legacy_jpeg and path.lower().endswith((".jpg", ".jpeg")))
                         and type(size) is int
                         and type(mtime_ns) is int
                         and type(valid) is int

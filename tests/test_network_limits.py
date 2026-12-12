@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import inspect
 import tempfile
+from copy import replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from nga_tools.commands.backup import backup_all
+from nga_tools.commands.network import configure_network_limits_from_args
+from nga_tools.config import get_config, use_config_override
 from nga_tools.core import downloads
 from nga_tools.core.downloads import effective_download_concurrency
 from nga_tools.network_limits import (
@@ -16,8 +20,12 @@ from nga_tools.network_limits import (
     get_image_concurrency,
 )
 from nga_tools.ngaclient import NGAClient
-from nga_tools.ngaclient.api_runtime import use_api_runtime
-from nga_tools.core.image_download_runtime import image_download_runtime_metrics
+from nga_tools.ngaclient.api_runtime import active_api_runtime_capacity, use_api_runtime
+from nga_tools.core.image_download_runtime import (
+    active_audio_download_runtime_capacity,
+    active_image_download_runtime_capacity,
+    image_download_runtime_metrics,
+)
 
 
 class _ApiResponse:
@@ -96,6 +104,47 @@ class _FailedClientSession(_ClientSession):
 
 
 class NetworkLimitsTest:
+    def test_backup_runtimes_use_command_line_concurrency(self) -> None:
+        config = replace(
+            get_config(),
+            api_concurrency=2,
+            image_concurrency=3,
+            audio_concurrency=6,
+        )
+
+        def check_limits(**_kwargs: object) -> None:
+            assert active_api_runtime_capacity() == get_api_concurrency() == 5
+            assert active_image_download_runtime_capacity() == get_image_concurrency() == 7
+            assert active_audio_download_runtime_capacity() == get_audio_concurrency() == 1
+
+        with (
+            use_config_override(config),
+            patch(
+                "nga_tools.commands.backup.run_thread_config_batch",
+                side_effect=check_limits,
+            ) as run_batch,
+        ):
+            backup_all({
+                "all_threads": True,
+                "api_concurrency": 5,
+                "image_concurrency": 7,
+                "audio_concurrency": 1,
+            })
+            run_batch.assert_called_once()
+            assert configure_network_limits_from_args({}) == config
+            assert (get_api_concurrency(), get_image_concurrency(), get_audio_concurrency()) == (
+                2, 3, 6
+            )
+
+    def test_partial_limit_override_preserves_other_limits(self) -> None:
+        config = SimpleNamespace(api_concurrency=2, image_concurrency=3, audio_concurrency=5)
+        with patch("nga_tools.commands.network.get_config", return_value=config):
+            effective = configure_network_limits_from_args({"api_concurrency": 4})
+        assert effective.api_concurrency == 4
+        assert effective.image_concurrency == 3
+        assert effective.audio_concurrency == 5
+        assert config.api_concurrency == 2
+
     def test_configure_network_limits_sets_separate_limits(self) -> None:
         configure_network_limits(
             api_concurrency=2,

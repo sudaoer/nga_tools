@@ -5,7 +5,7 @@ from _thread import LockType
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, cast
+from typing import Optional
 
 from nga_tools.backup import image_index
 from nga_tools.backup.archive_store import ARCHIVE_DB_FILENAME
@@ -22,6 +22,7 @@ from nga_tools.web.database import (
 )
 from nga_tools.web.image_usage import ImageUsageSnapshot, build_image_usage_snapshot
 from nga_tools.web.thread_data import (
+    CachedArchiveStats,
     PostVersionThreadSummary,
     ThreadSummary,
     ThreadSummaryDetail,
@@ -30,7 +31,6 @@ from nga_tools.web.thread_data import (
     scan_thread_summaries,
 )
 
-ThreadListFingerprint = tuple[str, ...]
 DatabaseListFingerprint = tuple[str, ...]
 DatabaseSchemaFingerprint = str
 ImageUsageFingerprint = tuple[str, ...]
@@ -42,22 +42,6 @@ def _new_lock() -> LockType:
 
 
 def _new_lock_map() -> dict[Path, LockType]:
-    return {}
-
-
-
-def _new_post_version_fingerprint_map() -> dict[
-    ThreadSummaryDetail,
-    ThreadListFingerprint,
-]:
-    return {}
-
-
-
-def _new_post_version_thread_map() -> dict[
-    ThreadSummaryDetail,
-    list[PostVersionThreadSummary],
-]:
     return {}
 
 
@@ -84,47 +68,6 @@ def _file_fingerprint(path: Path) -> str:
 def _sqlite_fingerprint(path: Path) -> str:
     wal_path = Path(str(path) + "-wal")
     return f"{_file_fingerprint(path)}:{_file_fingerprint(wal_path)}"
-
-
-
-def _thread_list_fingerprint(output_dir: Path) -> ThreadListFingerprint:
-    entries = [
-        f"config:{_file_fingerprint(Path(get_config().thread_config_file))}",
-        f"output:{_file_fingerprint(output_dir)}",
-    ]
-    if not output_dir.is_dir():
-        return tuple(entries)
-
-    for thread_folder in sorted(output_dir.iterdir(), key=lambda path: path.name):
-        if not thread_folder.is_dir():
-            continue
-        if parse_thread_dir_name(thread_folder.name) is None:
-            continue
-        archive_path = thread_folder / ARCHIVE_DB_FILENAME
-        entries.append(
-            "\0".join(
-                [
-                    thread_folder.name,
-                    _file_fingerprint(thread_folder),
-                    _sqlite_fingerprint(archive_path),
-                    _file_fingerprint(thread_folder / "warnings.log"),
-                    _file_fingerprint(thread_folder / "json"),
-                ]
-            )
-        )
-    return tuple(entries)
-
-
-
-def _copy_thread_summaries(items: list[ThreadSummary]) -> list[ThreadSummary]:
-    return [cast(ThreadSummary, dict(item)) for item in items]
-
-
-
-def _copy_post_version_thread_summaries(
-    items: list[PostVersionThreadSummary],
-) -> list[PostVersionThreadSummary]:
-    return [cast(PostVersionThreadSummary, dict(item)) for item in items]
 
 
 
@@ -200,13 +143,10 @@ def _image_usage_fingerprint(output_dir: Path) -> ImageUsageFingerprint:
 
 
 
-@dataclass
-
-
 class ThreadSummaryCache:
-    _guard: LockType = field(default_factory=_new_lock)
-    _fingerprint: Optional[ThreadListFingerprint] = None
-    _items: Optional[list[ThreadSummary]] = None
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._archives: dict[Path, CachedArchiveStats] = {}
 
     def read(
         self,
@@ -215,39 +155,14 @@ class ThreadSummaryCache:
         *,
         refresh: bool,
     ) -> list[ThreadSummary]:
-        fingerprint = _thread_list_fingerprint(output_dir)
         with self._guard:
-            if (
-                not refresh
-                and self._fingerprint == fingerprint
-                and self._items is not None
-            ):
-                return _copy_thread_summaries(self._items)
-
-            items = scan_thread_summaries(
-                output_dir,
-                metadata_by_key,
-                detail="full",
+            if refresh:
+                self._archives.clear()
+            return scan_thread_summaries(
+                output_dir, metadata_by_key, cache=self._archives
             )
-            self._fingerprint = _thread_list_fingerprint(output_dir)
-            self._items = _copy_thread_summaries(items)
-            return _copy_thread_summaries(items)
 
-
-
-@dataclass
-
-
-class PostVersionThreadCache:
-    _guard: LockType = field(default_factory=_new_lock)
-    _fingerprints: dict[ThreadSummaryDetail, ThreadListFingerprint] = field(
-        default_factory=_new_post_version_fingerprint_map
-    )
-    _items: dict[ThreadSummaryDetail, list[PostVersionThreadSummary]] = field(
-        default_factory=_new_post_version_thread_map
-    )
-
-    def read(
+    def read_post_version_threads(
         self,
         output_dir: Path,
         metadata_by_key: dict[tuple[int, str], ThreadConfig],
@@ -255,24 +170,12 @@ class PostVersionThreadCache:
         detail: ThreadSummaryDetail,
         refresh: bool,
     ) -> list[PostVersionThreadSummary]:
-        fingerprint = _thread_list_fingerprint(output_dir)
         with self._guard:
-            if (
-                not refresh
-                and self._fingerprints.get(detail) == fingerprint
-                and detail in self._items
-            ):
-                return _copy_post_version_thread_summaries(self._items[detail])
-
-            items = read_post_version_thread_summaries(
-                output_dir,
-                metadata_by_key,
-                detail=detail,
+            if refresh:
+                self._archives.clear()
+            return read_post_version_thread_summaries(
+                output_dir, metadata_by_key, detail=detail, cache=self._archives
             )["items"]
-            self._fingerprints[detail] = _thread_list_fingerprint(output_dir)
-            self._items[detail] = _copy_post_version_thread_summaries(items)
-            return _copy_post_version_thread_summaries(items)
-
 
 
 @dataclass
@@ -397,7 +300,6 @@ class ViewerContext:
     static_dir: Path
     post_version_selection_locks: PostVersionSelectionLocks
     thread_summary_cache: ThreadSummaryCache
-    post_version_thread_cache: PostVersionThreadCache
     database_summary_cache: DatabaseSummaryCache
     database_schema_cache: DatabaseSchemaCache
     image_usage_cache: ImageUsageCache

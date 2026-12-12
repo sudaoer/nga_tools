@@ -110,6 +110,20 @@ def backup_local_work_kind(
         )
 
 
+def _ensure_local_processing_stores(archive_store: ThreadArchiveStore) -> None:
+    try:
+        pagination = archive_store.state.read_current_pagination_state()
+    except (FileNotFoundError, UnsupportedStorageFormatError):
+        pagination = None
+    if pagination is None:
+        archive_store.state.ensure_schema()
+    try:
+        with archive_store.cache_read_connection():
+            pass
+    except (FileNotFoundError, UnsupportedStorageFormatError):
+        archive_store.cache.ensure_schema()
+
+
 def _backup_local_work_kind(
     tid: int,
     aid: Optional[int],
@@ -122,8 +136,7 @@ def _backup_local_work_kind(
     )
     if not archive_store.exists():
         return "refresh"
-    archive_store.state.ensure_schema()
-    archive_store.cache.ensure_schema()
+    _ensure_local_processing_stores(archive_store)
 
     try:
         snapshot = archive_store.state.read_backup_processing_snapshot()
@@ -198,7 +211,9 @@ def _backup_local_work_kind(
                     mode="scheduled",
                 )
             )
-            if retry_selection.due_lous:
+            if archive_processing.has_actionable_missing_floor_retries(
+                archive_store, tid, aid, snapshot, retry_selection.due_lous
+            ):
                 return "maintenance"
     return None
 
@@ -217,6 +232,40 @@ def _read_incremental_base_snapshot(
             return None
     except ValueError:
         return None
+
+
+def maintain_archived_media(tid: int, aid: int | None) -> None:
+    """远端帖子不可读时，单独维护本地归档中的媒体引用。"""
+    store = ThreadArchiveStore(Path(get_folder(tid, aid, create=False)))
+    if not store.exists():
+        return
+    with store.connection_session(), time_section("本地归档媒体维护"):
+        if not store.posts.max_post_version_id():
+            return
+        _ensure_local_processing_stores(store)
+        snapshot = store.state.read_backup_processing_snapshot()
+        overlays = store.overlays.post_overlays_fingerprint()
+        selections = store.posts.post_version_selections_fingerprint()
+        if not archive_image_processing.image_state_is_current(
+            snapshot,
+            post_overlays_hash=overlays,
+            post_version_selections_hash=selections,
+        ):
+            if not archive_image_processing.rebuild_image_reference_state(
+                tid,
+                aid,
+                store,
+                snapshot=snapshot,
+                post_overlays_hash=overlays,
+                post_version_selections_hash=selections,
+            ):
+                raise RuntimeError("图片引用重建期间归档已变化。")
+        elif snapshot.pending_image_retries:
+            if not archive_image_processing.retry_archived_images(
+                tid, aid, store, snapshot
+            ):
+                raise RuntimeError("图片重试期间归档已变化。")
+        maintain_archived_audio(tid, aid, store, force=False, processing_snapshot=snapshot)
 
 
 def maintain_thread_backup(
@@ -244,8 +293,7 @@ def _maintain_thread_backup(
     schedule_missing_floor_retries: bool,
 ) -> None:
     with time_section("处理状态Schema兼容检查"):
-        archive_store.state.ensure_schema()
-        archive_store.cache.ensure_schema()
+        _ensure_local_processing_stores(archive_store)
     with time_section("处理状态元数据读取"):
         snapshot = archive_store.state.read_backup_processing_snapshot()
     if snapshot.floor_state is None or snapshot.image_state is None:
@@ -499,6 +547,19 @@ def _backup_thread_sub(
     previous_processing_snapshot = _read_incremental_base_snapshot(
         archive_store
     )
+    # 历史分页会在远端缩页后保留。增量探测与补抓均从上次有效尾页开始。
+    previous_pagination = (
+        previous_processing_snapshot.current_pagination_state
+        if previous_processing_snapshot is not None
+        else None
+    )
+    if existing_page_numbers and previous_pagination is None:
+        previous_pagination = archive_store.posts.read_latest_pagination_observation()
+    if previous_pagination is not None:
+        existing_page_numbers = {
+            page for page in existing_page_numbers
+            if page <= previous_pagination.page_count
+        }
     previous_floor_state = (
         previous_processing_snapshot.floor_state
         if previous_processing_snapshot is not None and existing_page_numbers

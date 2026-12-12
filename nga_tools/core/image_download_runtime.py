@@ -798,13 +798,18 @@ class DownloadRuntime:
                 replace_temp_file(temp_path, target_path)
                 atomic_replace_seconds += perf_counter() - replace_started_at
                 temp_path = None
-            return {
+            result: DownloadFileResult = {
                 "url": logical_url,
                 "save_path": str(target_path),
                 "success": True,
+                "http_status": response.status,
                 "content_sha256": content_hasher.hexdigest(),
                 "content_bytes": downloaded_bytes,
             }
+            media_type = response.headers.get("Content-Type", "").partition(";")[0].strip()
+            if media_type:
+                result["content_type"] = media_type.lower()
+            return result
         except (
             aiohttp.ClientConnectionError,
             aiohttp.ClientPayloadError,
@@ -836,6 +841,18 @@ class DownloadRuntime:
                 http_status=status,
                 retryable=(status in retry_statuses if status is not None else True),
             )
+        except OSError as error:
+            if not headers_received:
+                raise
+            return {
+                "url": logical_url,
+                "save_path": str(target_path),
+                "success": False,
+                "error": str(error),
+                "failure_kind": (
+                    "audio_store" if self.resource_kind == "audio" else "image_store"
+                ),
+            }
         finally:
             if request_started:
                 if not headers_received:

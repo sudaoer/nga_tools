@@ -14,8 +14,10 @@ from nga_tools.backup.floor_models import (
     FLOOR_MAP_VERSION,
     StoredFloorMap,
 )
+from nga_tools.backup.post_overlay import make_post_overlay
 from nga_tools.core.hashing import hash_text
 from nga_tools.forum.thread_configs import ThreadConfig
+from nga_tools.web import post_data as web_post_data
 from nga_tools.web.output_files import safe_output_file
 from nga_tools.web.post_data import read_post_version_preview, read_posts
 from nga_tools.web.thread_data import scan_thread_summaries
@@ -268,6 +270,77 @@ class WebViewerDataTest:
 
         assert result["matchingPostCount"] == 2
         assert [item["lou"] for item in result["items"]] == [2, 4]
+
+    def test_floor_range_loads_only_page_lous_and_counts_distinct_lous(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+    ) -> None:
+        output_dir = tmp_path / "output"
+        thread_dir = output_dir / "101_201"
+        _write_archive(thread_dir, [_post(1, "旧版"), _post(102, "旧版")])
+        _write_archive(thread_dir, [_post(lou, "当前") for lou in range(100, 150, 2)])
+        calls: list[set[int] | None] = []
+        original = ArchivePostRepository.read_effective_post_rows
+
+        def read_rows(store: ArchivePostRepository, lous: set[int] | None = None):
+            calls.append(lous)
+            return original(store, lous)
+
+        monkeypatch.setattr(ArchivePostRepository, "read_effective_post_rows", read_rows)
+        first = read_posts(output_dir, 101, "201", page=1, lou_from=100, lou_to=149)
+        last = read_posts(output_dir, 101, "201", page=9, lou_from=100, lou_to=10**30)
+        empty = read_posts(output_dir, 101, "201", page=3, lou_from=100, lou_to=99)
+
+        assert first["postCount"] == 26
+        assert first["maxLou"] == 148
+        assert first["matchingPostCount"] == 25
+        assert first["totalPages"] == 2
+        assert [item["lou"] for item in first["items"]] == list(range(100, 140, 2))
+        assert last["page"] == 2 and last["offset"] == 20
+        assert [item["lou"] for item in last["items"]] == list(range(140, 150, 2))
+        assert empty["total"] == 0 and empty["items"] == []
+        assert calls == [set(range(100, 140, 2)), set(range(140, 150, 2)), set()]
+
+    def test_search_in_range_limits_rows_and_uses_effective_content(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+    ) -> None:
+        output_dir = tmp_path / "output"
+        thread_dir = output_dir / "101_201"
+        _write_archive(thread_dir, [_post(50, "命中旧版")])
+        _write_archive(
+            thread_dir,
+            [_post(lou, "命中" if lou % 2 else "其他") for lou in range(49, 55)],
+        )
+        store = ThreadArchiveStore(thread_dir)
+        with closing(sqlite3.connect(store.db_path)) as connection:
+            version_id = connection.execute(
+                "SELECT MIN(id) FROM post_versions WHERE lou = 50"
+            ).fetchone()[0]
+        store.posts.upsert_post_version_selection(50, version_id)
+        store.overlays.upsert_post_overlay(51, make_post_overlay(""))
+        store.overlays.upsert_post_overlay(52, make_post_overlay("命中覆盖"))
+        calls: list[set[int] | None] = []
+        original = ArchivePostRepository.read_effective_post_rows
+
+        def read_rows(store: ArchivePostRepository, lous: set[int] | None = None):
+            calls.append(lous)
+            return original(store, lous)
+
+        monkeypatch.setattr(ArchivePostRepository, "read_effective_post_rows", read_rows)
+        monkeypatch.setattr(web_post_data, "SQLITE_MAX_VARIABLES", 2)
+        result = read_posts(
+            output_dir, 101, "201", page=1, query="命中", lou_from=50, lou_to=53
+        )
+
+        assert calls == [{50, 51}, {52, 53}]
+        assert result["postCount"] == 6
+        assert result["matchingPostCount"] == 3
+        assert [item["lou"] for item in result["items"]] == [50, 52, 53]
+        assert result["items"][0]["manualVersion"] is True
+        assert result["items"][1]["hasOverlay"] is True
 
     def test_reads_filtered_page_without_matches(
         self,

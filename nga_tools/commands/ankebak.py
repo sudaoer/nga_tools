@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from time import perf_counter
@@ -9,6 +10,7 @@ from nga_tools.backup.archive import (
     backup_local_work_kind,
     backup_thread,
     backup_thread_sub,
+    maintain_archived_media,
     maintain_thread_backup,
 )
 from nga_tools.backup.image_validation import (
@@ -19,7 +21,9 @@ from nga_tools.commands.forum import sync_default_forum_watch
 from nga_tools.commands.network import configure_network_limits_from_args
 from nga_tools.commands.thread_batch import run_thread_config_batch
 from nga_tools.commands.types import CommandArgs, optional_bool, optional_int
-from nga_tools.console import report_info
+from nga_tools.config import AppConfig, get_config
+from nga_tools.console import WarningCategory, report_info, report_warning
+from nga_tools.core.paths import batch_timing_log_path
 from nga_tools.forum.ankebak_state import (
     AnkebakStateStore,
     AnkebakThreadState,
@@ -31,7 +35,13 @@ from nga_tools.forum.thread_configs import (
     thread_config_aid,
     thread_config_tid,
 )
-from nga_tools.ngaclient.client import ForumThread
+from nga_tools.forum.timing import ForumSyncTimingSnapshot
+from nga_tools.timing import write_batch_timing_summary
+from nga_tools.ngaclient.client import (
+    ForumThread,
+    NGAPageError,
+    is_thread_status_abnormal_error,
+)
 from nga_tools.ngaclient.session import ThreadLocalAPISessionPool, use_api_session
 from nga_tools.ngaclient.api_runtime import use_api_runtime
 from nga_tools.core.image_download_runtime import (
@@ -123,29 +133,111 @@ def _jobs_for_threads(
     return jobs, skipped_count
 
 
+@dataclass
+class _AutoBackupTiming:
+    started_at: datetime
+    wall_start: float
+    stage: str = "网络初始化"
+    forum_seconds: float | None = None
+    forum_timing: ForumSyncTimingSnapshot | None = None
+    planning_start: float | None = None
+    planning_seconds: float | None = None
+    water_level_seconds: float | None = None
+    batch_start: float | None = None
+    summary_written: bool = False
+
+    def mark_summary_written(self) -> None:
+        self.summary_written = True
+
+    def write_without_batch(
+        self,
+        retention_days: int,
+        *,
+        error: BaseException | None = None,
+        reason: str | None = None,
+    ) -> None:
+        now = perf_counter()
+        planning = self.planning_seconds
+        if planning is None and self.planning_start is not None:
+            planning = now - self.planning_start
+        write_batch_timing_summary(
+            batch_timing_log_path(),
+            task_name="backup auto",
+            started_at=self.started_at,
+            wall_seconds=now - self.wall_start,
+            total_threads=0 if self.batch_start is None else None,
+            snapshots=(),
+            thread_failure_categories=Counter(),
+            retention_days=retention_days,
+            forum_sync_seconds=self.forum_seconds,
+            forum_sync_timing=self.forum_timing,
+            planning_seconds=planning,
+            water_level_seconds=self.water_level_seconds,
+            batch_execution_seconds=(
+                0.0 if self.batch_start is None else now - self.batch_start
+            ),
+            command_failure=None if error is None else (self.stage, error),
+            no_jobs_reason=reason,
+        )
+
+
 def backup_auto(args: CommandArgs) -> None:
-    command_started_at = datetime.now().astimezone()
-    command_wall_start = perf_counter()
+    timing = _AutoBackupTiming(datetime.now().astimezone(), perf_counter())
+    app_config = get_config()
+    try:
+        app_config = configure_network_limits_from_args(args)
+        no_jobs_reason = _run_backup_auto(args, app_config, timing)
+    except (Exception, KeyboardInterrupt) as error:
+        if timing.summary_written:
+            raise
+        report_warning(
+            WarningCategory.TASK_FAILURE,
+            f"智能备份在{timing.stage}阶段失败，异常类型为 {type(error).__name__}。",
+        )
+        if app_config.timing_log_enabled:
+            try:
+                timing.write_without_batch(
+                    app_config.timing_log_retention_days, error=error
+                )
+            except Exception as log_error:
+                error.add_note(f"写入批量计时摘要失败：{log_error}")
+        raise
+    if no_jobs_reason is not None:
+        report_info(no_jobs_reason)
+        if app_config.timing_log_enabled:
+            timing.write_without_batch(
+                app_config.timing_log_retention_days, reason=no_jobs_reason
+            )
 
-    app_config = configure_network_limits_from_args(args)
 
+def _run_backup_auto(
+    args: CommandArgs,
+    app_config: AppConfig,
+    timing: _AutoBackupTiming,
+) -> str | None:
+    timing.stage = "论坛同步"
     forum_sync_start = perf_counter()
-    forum_result = sync_default_forum_watch(args)
-    forum_sync_seconds = perf_counter() - forum_sync_start
+    try:
+        forum_result = sync_default_forum_watch(args)
+    finally:
+        timing.forum_seconds = perf_counter() - forum_sync_start
+    timing.forum_timing = forum_result.timing
 
+    timing.stage = "读取帖子配置"
     thread_configs = NGAThreadConfigs().get_thread_configs()
     if not thread_configs:
-        report_info("没有找到任何帖子配置。")
-        return
+        return "没有找到任何帖子配置。"
 
-    planning_start = perf_counter()
+    timing.planning_start = perf_counter()
+    timing.stage = "水位读取"
     now = datetime.now().astimezone()
     state_store = AnkebakStateStore()
 
     water_level_start = perf_counter()
     states = state_store.load_states()
-    water_level_seconds = perf_counter() - water_level_start
+    timing.water_level_seconds = perf_counter() - water_level_start
 
+    timing.stage = "任务选择"
     jobs, skipped_count = _jobs_for_threads(
         thread_configs,
         forum_result.fresh_threads,
@@ -175,11 +267,11 @@ def backup_auto(args: CommandArgs) -> None:
         f"本地检查失败{planning_failure_count}个，"
         f"无变化跳过{skipped_count}个。"
     )
-    planning_seconds = perf_counter() - planning_start
+    timing.planning_seconds = perf_counter() - timing.planning_start
     if not jobs:
-        report_info("没有需要执行的ankebak任务。")
-        return
+        return "没有需要执行的ankebak任务。"
 
+    timing.stage = "批次初始化"
     jobs_by_target = {
         ankebak_target_key(
             thread_config_tid(job.thread_config),
@@ -207,27 +299,32 @@ def backup_auto(args: CommandArgs) -> None:
             use_api_session(session_pool.session()),
             use_image_validation_cache(validation_cache),
         ):
-            if job.mode == "full":
-                backup_thread(
-                    tid,
-                    aid,
-                    write_json=write_json,
-                    schedule_missing_floor_retries=True,
-                )
-            elif job.mode == "sub":
-                backup_thread_sub(
-                    tid,
-                    aid,
-                    write_json=write_json,
-                    allow_unchanged_author_fast_path=True,
-                    schedule_missing_floor_retries=True,
-                )
-            else:
-                maintain_thread_backup(
-                    tid,
-                    aid,
-                    schedule_missing_floor_retries=True,
-                )
+            try:
+                if job.mode == "full":
+                    backup_thread(
+                        tid,
+                        aid,
+                        write_json=write_json,
+                        schedule_missing_floor_retries=True,
+                    )
+                elif job.mode == "sub":
+                    backup_thread_sub(
+                        tid,
+                        aid,
+                        write_json=write_json,
+                        allow_unchanged_author_fast_path=True,
+                        schedule_missing_floor_retries=True,
+                    )
+                else:
+                    maintain_thread_backup(
+                        tid,
+                        aid,
+                        schedule_missing_floor_retries=True,
+                    )
+            except NGAPageError as error:
+                if is_thread_status_abnormal_error(error):
+                    maintain_archived_media(tid, aid)
+                raise
 
         state_store.record_success(
             tid=tid,
@@ -248,6 +345,8 @@ def backup_auto(args: CommandArgs) -> None:
         use_image_store_metrics(),
         use_image_download_coordination(),
     ):
+        timing.stage = "批次执行"
+        timing.batch_start = perf_counter()
         run_thread_config_batch(
             action=action,
             progress_text="正在执行智能备份",
@@ -260,10 +359,12 @@ def backup_auto(args: CommandArgs) -> None:
             task_name="backup auto",
             write_batch_timing_log=True,
             thread_configs=[job.thread_config for job in jobs],
-            command_started_at=command_started_at,
-            command_wall_start=command_wall_start,
-            forum_sync_seconds=forum_sync_seconds,
-            forum_sync_timing=forum_result.timing,
-            planning_seconds=planning_seconds,
-            water_level_seconds=water_level_seconds,
+            command_started_at=timing.started_at,
+            command_wall_start=timing.wall_start,
+            forum_sync_seconds=timing.forum_seconds,
+            forum_sync_timing=timing.forum_timing,
+            planning_seconds=timing.planning_seconds,
+            water_level_seconds=timing.water_level_seconds,
+            on_summary_written=timing.mark_summary_written,
         )
+    return None

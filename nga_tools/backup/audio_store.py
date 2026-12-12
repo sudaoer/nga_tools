@@ -146,6 +146,7 @@ def _initialize_audio_index(output_root: Path) -> Path:
         ) as connection:
             configure_connection(connection)
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 if new_database:
                     ensure_storage_metadata(connection, role="audio_index")
                 else:
@@ -282,80 +283,46 @@ def audio_mappings_for_urls(
     if not db_path.is_file():
         return {}
 
-    mappings: dict[str, AudioMapping] = {}
-    found_urls: set[str] = set()
+    def read_mappings(
+        connection: sqlite3.Connection, requested: list[str]
+    ) -> dict[str, AudioMapping]:
+        mappings: dict[str, AudioMapping] = {}
+        for chunk in iter_in_clause_chunks(requested):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = connection.execute(
+                f"""
+                SELECT url, unique_rel_path, content_sha256, content_bytes, duration_seconds
+                FROM audio_mappings
+                WHERE url IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall()
+            for raw_row in rows:
+                mapping = _row_to_mapping(tuple(raw_row))
+                if mapping is None:
+                    continue
+                if require_existing_file and not _mapping_path_is_valid(
+                    output_root, mapping
+                ):
+                    continue
+                mappings[mapping.url] = mapping
+        return mappings
+
     try:
         with closing(_open_readonly_connection(db_path)) as connection:
-            for chunk in iter_in_clause_chunks(normalized_urls):
-                placeholders = ",".join("?" for _item in chunk)
-                rows = connection.execute(
-                    f"""
-                    SELECT
-                        url,
-                        unique_rel_path,
-                        content_sha256,
-                        content_bytes,
-                        duration_seconds
-                    FROM audio_mappings
-                    WHERE url IN ({placeholders})
-                    """,
-                    chunk,
-                ).fetchall()
-                for raw_row in rows:
-                    mapping = _row_to_mapping(tuple(raw_row))
-                    if mapping is None:
-                        continue
-                    if require_existing_file and not _mapping_path_is_valid(
-                        output_root,
-                        mapping,
-                    ):
-                        continue
-                    mappings[mapping.url] = mapping
-                    found_urls.add(mapping.url)
-
-            alias_by_url: dict[str, str] = {}
-            alias_urls: set[str] = set()
-            for url in normalized_urls:
-                if url in found_urls:
-                    continue
-                alias_url = attachment_url_alias(url)
-                if alias_url is not None:
-                    alias_by_url[url] = alias_url
-                    alias_urls.add(alias_url)
-            if alias_urls:
-                for chunk in iter_in_clause_chunks(sorted(alias_urls)):
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = connection.execute(
-                        f"""
-                        SELECT
-                            url,
-                            unique_rel_path,
-                            content_sha256,
-                            content_bytes,
-                            duration_seconds
-                        FROM audio_mappings
-                        WHERE url IN ({placeholders})
-                        """,
-                        chunk,
-                    ).fetchall()
-                    alias_mapping_by_url: dict[str, AudioMapping] = {}
-                    for raw_row in rows:
-                        mapping = _row_to_mapping(tuple(raw_row))
-                        if mapping is None:
-                            continue
-                        if require_existing_file and not _mapping_path_is_valid(
-                            output_root,
-                            mapping,
-                        ):
-                            continue
-                        alias_mapping_by_url[mapping.url] = mapping
-                    for requested_url, alias_url in alias_by_url.items():
-                        alias_mapping = alias_mapping_by_url.get(alias_url)
-                        if alias_mapping is not None:
-                            mappings[requested_url] = replace(
-                                alias_mapping,
-                                url=requested_url,
-                            )
+            mappings = read_mappings(connection, normalized_urls)
+            aliases = {
+                url: alias
+                for url in normalized_urls
+                if url not in mappings and (alias := attachment_url_alias(url)) is not None
+            }
+            if aliases:
+                missing = sorted(set(aliases.values()).difference(normalized_urls))
+                extra = read_mappings(connection, missing) if missing else {}
+                for url, alias in aliases.items():
+                    mapped = mappings.get(alias, extra.get(alias))
+                    if mapped is not None:
+                        mappings[url] = replace(mapped, url=url)
     except sqlite3.Error:
         return {}
     return mappings
@@ -671,22 +638,16 @@ def download_audio_tasks(
                         download_result,
                         output_root=root,
                     )
-                except ValueError as error:
-                    result_by_url[url] = {
-                        "url": url,
-                        "save_path": str(audio_unique_dir(root)),
-                        "success": False,
-                        "error": str(error),
-                        "failure_kind": "audio_validation",
-                    }
                 except Exception as error:
-                    result_by_url[url] = {
-                        "url": url,
-                        "save_path": str(audio_unique_dir(root)),
-                        "success": False,
-                        "error": str(error),
-                        "failure_kind": "audio_store",
-                    }
+                    result_by_url[url] = downloads.media_processing_failure(
+                        download_result,
+                        save_path=str(audio_unique_dir(root)),
+                        error=error,
+                        failure_kind=(
+                            "audio_validation" if isinstance(error, ValueError)
+                            else "audio_store"
+                        ),
+                    )
                 else:
                     stored_by_url[url] = stored
                     mappings_to_write.append(stored.mapping)

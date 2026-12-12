@@ -125,13 +125,25 @@ def fetch_backup_page(
     try:
         return client.get_page(tid, aid, page_number)
     except NGAPageError as error:
-        if not _is_author_empty_page_error(error, aid, page_number, page_count):
-            raise
-        report_warning(
-            WarningCategory.POST_CONTENT,
-            f"只看作者第{page_number}页为空，继续获取后续页面。",
+        return _recover_empty_author_page(
+            error, aid, page_number, page_count, reference_page_data
         )
-        return _empty_author_page_data(reference_page_data, page_number)
+
+
+def _recover_empty_author_page(
+    error: NGAPageError,
+    aid: Optional[int],
+    page_number: int,
+    page_count: int,
+    reference_page_data: PageData,
+) -> PageData:
+    if not _is_author_empty_page_error(error, aid, page_number, page_count):
+        raise error
+    report_warning(
+        WarningCategory.POST_CONTENT,
+        f"只看作者第{page_number}页为空，继续获取后续页面。",
+    )
+    return _empty_author_page_data(reference_page_data, page_number)
 
 
 def fetch_backup_pages(
@@ -143,28 +155,34 @@ def fetch_backup_pages(
     *,
     write_json: bool = False,
 ) -> dict[int, PageData]:
-    folder_json = Path(get_folder(tid, aid, "debug_json")) if write_json else None
-    page_data_by_page: dict[int, PageData] = {}
-    for page_number in range(1, page_count + 1):
+    def report_page_complete(page_number: int, completed: int, total: int) -> None:
         report_progress(
-            f"正在获取第{page_number}页",
-            completed=page_number - 1,
-            total=page_count,
+            f"已获取第{page_number}页",
+            completed=completed + 1,
+            total=total + 1,
         )
-        if page_number == 1:
-            page_data = first_page_data
-        else:
-            page_data = fetch_backup_page(
-                client,
+
+    def recover_page(page_number: int, error: NGAPageError) -> PageData:
+        return _recover_empty_author_page(
+            error, aid, page_number, page_count, first_page_data
+        )
+
+    page_data_by_page = {1: first_page_data}
+    report_progress("已获取第1页", completed=1, total=page_count)
+    if page_count > 1:
+        page_data_by_page.update(
+            client.get_pages(
                 tid,
                 aid,
-                page_number,
-                page_count,
-                first_page_data,
+                range(2, page_count + 1),
+                on_page_complete=report_page_complete,
+                on_page_error=recover_page if aid is not None else None,
             )
-        if folder_json is not None:
+        )
+    if write_json:
+        folder_json = Path(get_folder(tid, aid, "debug_json"))
+        for page_number, page_data in page_data_by_page.items():
             write_page_json(folder_json, page_number, page_data)
-        page_data_by_page[page_number] = page_data
     report_progress(
         "页面获取完成",
         completed=page_count,
@@ -175,7 +193,7 @@ def fetch_backup_pages(
 
 def page_count_from_page_data(page_data: PageData) -> int:
     total_pages = page_data.get("totalPage", 1)
-    if not isinstance(total_pages, int):
+    if type(total_pages) is not int or total_pages < 1:
         raise ValueError(f"Invalid totalPage value: {total_pages!r}")
     return total_pages
 

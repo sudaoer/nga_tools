@@ -502,6 +502,7 @@ class ThreadArchiveStore:
         new_database: bool,
     ) -> None:
         with connection:
+            connection.execute("BEGIN IMMEDIATE")
             if new_database:
                 ensure_storage_metadata(connection, role="archive_data")
             else:

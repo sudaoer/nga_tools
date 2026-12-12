@@ -127,6 +127,7 @@ class ForumThreadStore:
         try:
             with connection:
                 if new_database:
+                    connection.execute("BEGIN IMMEDIATE")
                     ensure_storage_metadata(connection, role="forum_data")
                 _require_current_forum_schema_once(
                     connection,
@@ -231,6 +232,7 @@ class ForumThreadStore:
         results: list[ForumThreadUpsertResult] = []
         with closing(self._open_write_connection()) as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 self._ensure_table(connection, fid)
                 for threads in page_threads:
                     thread_list = list(threads)
@@ -354,6 +356,7 @@ class ForumThreadStore:
 
         with closing(self._open_write_connection()) as own_connection:
             with own_connection:
+                own_connection.execute("BEGIN IMMEDIATE")
                 table_name = self._ensure_table(own_connection, fid)
                 existing_tids = self._existing_tids_in_connection(
                     own_connection,

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFile
 
 from nga_tools.backup import image_index, image_store, image_validation_store
 from nga_tools.backup.image_pipeline import download_images_compact
@@ -17,7 +17,11 @@ from nga_tools.backup.image_validation import (
     ImageValidationCache,
     canonical_image_path_key,
 )
-from nga_tools.core.image_formats import image_file_is_valid
+from nga_tools.core.image_formats import (
+    image_file_error,
+    image_file_is_valid,
+    open_image_for_processing,
+)
 from nga_tools.core.download_types import DownloadFileResult
 from nga_tools.storage import UnsupportedStorageFormatError
 from nga_tools.timing import use_timing_log
@@ -370,6 +374,66 @@ def _setup_output_dir(tmp_path: Path) -> Path:
     output_dir = tmp_path / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
     return output_dir
+
+
+@pytest.mark.parametrize("allow_truncated", [True, False])
+def test_truncated_jpeg_rechecks_legacy_cache_without_dropping_png(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_truncated: bool,
+) -> None:
+    output_dir = _setup_output_dir(tmp_path)
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", allow_truncated)
+    images = output_dir / "images_unique"
+    images.mkdir()
+    png = images / "cached.png"
+    jpeg = images / "missing-tail.JPG"
+    other_jpeg = images / "second.jpeg"
+    Image.new("RGB", (1, 1)).save(png)
+    Image.new("RGB", (1024, 1024), color="red").save(jpeg)
+    complete = jpeg.read_bytes()
+    jpeg.write_bytes(complete[: len(complete) * 9 // 10])
+    other_jpeg.write_bytes(complete)
+    assert image_file_is_valid(other_jpeg)
+    with open_image_for_processing(other_jpeg) as opened:
+        assert opened.size == (1024, 1024)
+    assert image_file_error(jpeg) == "JPEG 数据已截断"
+    with pytest.raises(OSError, match="JPEG 数据已截断"):
+        open_image_for_processing(jpeg)
+    assert ImageFile.LOAD_TRUNCATED_IMAGES is allow_truncated
+
+    image_validation_store.save_persistent_validation_entries(
+        [
+            {
+                "canonical_path": str(path.resolve()),
+                "size": path.stat().st_size,
+                "mtime_ns": path.stat().st_mtime_ns,
+                "valid": True,
+            }
+            for path in (jpeg, other_jpeg, png)
+        ]
+    )
+    db_path = image_validation_store.image_cache_path().resolve()
+    with closing(sqlite3.connect(db_path)) as connection:
+        connection.execute("PRAGMA user_version = 0")
+    image_validation_store._INITIALIZED_IMAGE_CACHE_PATHS.discard(db_path)
+
+    first = ImageValidationCache()
+    first.preload({png, jpeg})
+    assert first.validate(png).source == "persistent"
+    bad = first.validate(jpeg)
+    assert bad.source == "deep"
+    assert not bad.valid
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone() == (0,)
+    first.flush_new_entries()
+
+    second = ImageValidationCache()
+    second.preload({png, jpeg, other_jpeg})
+    assert second.validate(png).source == "persistent"
+    assert second.validate(jpeg).source == "persistent"
+    assert not second.validate(jpeg).valid
+    assert second.validate(other_jpeg).source == "deep"
 
 
 def test_persistent_cache_survives_new_cache_instance(tmp_path: Path) -> None:

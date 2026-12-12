@@ -48,6 +48,7 @@ MissingFloorIncrementalFallbackReason = Literal[
 class ExactMissingFloorLocatorRead:
     exact_original_lou_by_author_lou: dict[int, int]
     fallback_reason: MissingFloorIncrementalFallbackReason | None
+    unlocatable_lous: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -104,12 +105,15 @@ class FloorLabels:
 class FloorMapBuildResult:
     floor_labels: FloorLabels
     recovered_missing_posts_by_author_lou: dict[int, RecoveredMissingPost]
+    floor_map: StoredFloorMap | None = None
+    unlocatable_lous: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
 class MissingOriginalInference:
     exact_original_by_author_lou: dict[int, int]
     candidate_originals_by_author_lou: dict[int, list[int]]
+    unlocatable_lous: frozenset[int] = frozenset()
 
 
 def format_candidate_lous(candidates: Sequence[int]) -> str:

@@ -16,11 +16,18 @@ import requests
 from rich.console import Console
 
 from nga_tools import config as config_module
+from nga_tools.backup.image_pipeline import ImageDownloadOutcome
 from nga_tools.backup.archive_store import ThreadArchiveStore
+from nga_tools.cli import dispatch_command
 from nga_tools.commands.ankebak import _jobs_for_threads, backup_auto
 from nga_tools.commands.forum import DefaultForumSyncResult
 from nga_tools.config import use_config_override
-from nga_tools.console import ConsoleReporter, use_reporter
+from nga_tools.console import (
+    ConsoleReporter,
+    WarningCategory,
+    report_warning,
+    use_reporter,
+)
 from nga_tools.forum.ankebak_state import (
     AnkebakStateStore,
     ankebak_target_key,
@@ -28,6 +35,7 @@ from nga_tools.forum.ankebak_state import (
 from nga_tools.forum.thread_configs import NGAThreadConfigs, ThreadConfig
 from nga_tools.ngaclient.client import ForumThread, NGAPageError
 from nga_tools.storage import UnsupportedStorageFormatError
+from nga_tools.timing import record_timing_label, record_timing_metric, time_section
 
 
 def _thread_config(tid: int = 101, aid: int | None = 201) -> ThreadConfig:
@@ -38,6 +46,53 @@ def _thread_config(tid: int = 101, aid: int | None = 201) -> ThreadConfig:
     if aid is not None:
         thread_config["aid"] = aid
     return thread_config
+
+
+def test_hidden_archive_rebuilds_media_and_retries_without_recording_success(
+    tmp_path: Path,
+) -> None:
+    image = "https://img.nga.cn/attachments/mon_202607/22/avatar.png"
+    audio = "https://img.nga.cn/attachments/mon_202607/22/track.mp3"
+    archive = ThreadArchiveStore(tmp_path / "output/101_201")
+    archive.ingest.upsert_page(
+        1,
+        {"totalPage": 1, "result": [{
+            "lou": 0, "pid": 123,
+            "content": f'[img]{image}[/img]<audio src="{audio}"></audio>',
+        }]},
+    )
+    with (
+        patch("nga_tools.commands.ankebak.sync_default_forum_watch",
+              return_value=DefaultForumSyncResult((), 0, 0, 0, 0, 0)),
+        patch.object(NGAThreadConfigs, "get_thread_configs", return_value=[_thread_config()]),
+        patch("nga_tools.commands.ankebak.backup_thread",
+              side_effect=NGAPageError(1, "帖子被设为隐藏")),
+        patch("nga_tools.backup.archive_image_processing._download_images",
+              side_effect=[
+                  ImageDownloadOutcome(0, [{
+                      "url": image, "success": False, "save_path": "",
+                      "failure_kind": "timeout",
+                  }]),
+                  ImageDownloadOutcome(1, []),
+              ]) as images,
+        patch("nga_tools.backup.audio_pipeline.download_audio_tasks",
+              return_value={"failed": [], "succeeded": []}) as audios,
+        _captured_reporter(),
+    ):
+        backup_auto({"workers": 1})
+        first = archive.state.read_backup_processing_snapshot()
+        assert [item.url for item in first.pending_image_retries] == [image]
+        assert first.image_state is not None and first.audio_state is not None
+        backup_auto({"workers": 1})
+        second = archive.state.read_backup_processing_snapshot()
+
+    assert not second.pending_image_retries
+    assert second.image_state == first.image_state
+    assert second.audio_state == first.audio_state
+    assert images.call_args_list == [call(101, 201, [{"url": image}])] * 2
+    assert audios.call_count == 1
+    assert audios.call_args.args[0] == [{"url": audio}]
+    assert not AnkebakStateStore().load_states()
 
 
 def _forum_thread(
@@ -430,6 +485,165 @@ def test_backup_auto_isolates_planning_failure_and_omits_success_detail(
     assert "本地检查失败1个" in output_text
     assert "本地维护完成：" not in output_text
     assert "批量ankebak完成：成功1个，失败1个。" in output_text
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_backup_auto_logs_forum_failure_before_starting_threads(enabled: bool) -> None:
+    app_config = replace(config_module.load_config(), timing_log_enabled=enabled)
+    error = requests.Timeout("筛查超时 Cookie: ngaPassportCid=secret")
+    with (
+        use_config_override(app_config),
+        patch("nga_tools.commands.ankebak.sync_default_forum_watch", side_effect=error),
+        patch("nga_tools.commands.ankebak.run_thread_config_batch") as run_batch,
+        _captured_reporter() as output,
+        pytest.raises(requests.Timeout) as exc_info,
+    ):
+        dispatch_command({"command": "backup", "action": "auto"})
+
+    assert exc_info.value is error
+    assert "任务失败1条" in output.getvalue()
+    run_batch.assert_not_called()
+    logs = list(Path(app_config.output_dir).glob("batch_timing-*.log"))
+    assert len(logs) == int(enabled)
+    if enabled:
+        summary = logs[0].read_text(encoding="utf-8")
+        assert "状态：失败" in summary
+        assert "失败阶段：论坛同步" in summary
+        assert "命令异常：Timeout，详情：筛查超时" in summary
+        assert "secret" not in summary
+        assert "批次执行：0.000s" in summary
+
+
+@pytest.mark.parametrize(
+    ("stage", "error"),
+    [
+        ("_run_thread_configs_parallel", RuntimeError("线程池初始化失败")),
+        ("_run_thread_configs_parallel", KeyboardInterrupt()),
+        ("_print_thread_batch_summary", RuntimeError("打印汇总失败")),
+    ],
+)
+def test_backup_auto_preserves_one_log_on_batch_interruption(
+    stage: str, error: BaseException
+) -> None:
+    app_config = replace(config_module.load_config(), timing_log_enabled=True)
+    with (
+        use_config_override(app_config),
+        patch(
+            "nga_tools.commands.ankebak.sync_default_forum_watch",
+            return_value=DefaultForumSyncResult((), 0, 0, 0, 0, 0),
+        ),
+        patch.object(
+            NGAThreadConfigs,
+            "get_thread_configs",
+            return_value=[_thread_config(), _thread_config(102, 202)],
+        ),
+        patch("nga_tools.commands.ankebak.backup_thread"),
+        patch(f"nga_tools.commands.thread_batch.{stage}", side_effect=error),
+        _captured_reporter(),
+        pytest.raises(type(error)) as caught,
+    ):
+        backup_auto({"workers": 2})
+    assert caught.value is error
+    (log,) = Path(app_config.output_dir).glob("batch_timing-*.log")
+    summary = log.read_text(encoding="utf-8")
+    if stage == "_print_thread_batch_summary":
+        assert "帖子：总数2，成功2，失败0" in summary
+    else:
+        assert "帖子：批次中断，未完成统计" in summary
+        assert "失败阶段：批次执行" in summary
+        assert f"命令异常：{type(error).__name__}" in summary
+
+
+@pytest.mark.parametrize("has_config", [True, False])
+def test_backup_auto_logs_no_jobs(has_config: bool) -> None:
+    app_config = replace(config_module.load_config(), timing_log_enabled=True)
+    with (
+        use_config_override(app_config),
+        patch(
+            "nga_tools.commands.ankebak.sync_default_forum_watch",
+            return_value=DefaultForumSyncResult((), 0, 0, 0, 0, 0),
+        ),
+        patch("nga_tools.commands.ankebak.NGAThreadConfigs") as configs,
+        patch("nga_tools.commands.ankebak._jobs_for_threads", return_value=([], 1)),
+        patch("nga_tools.commands.ankebak.run_thread_config_batch") as run_batch,
+        _captured_reporter() as output,
+    ):
+        configs.return_value.get_thread_configs.return_value = (
+            [_thread_config()] if has_config else []
+        )
+        backup_auto({})
+
+    run_batch.assert_not_called()
+    (path,) = Path(app_config.output_dir).glob("batch_timing-*.log")
+    summary = path.read_text(encoding="utf-8")
+    reason = "没有需要执行的ankebak任务。" if has_config else "没有找到任何帖子配置。"
+    assert reason in output.getvalue()
+    assert f"无任务原因：{reason}" in summary
+    assert "帖子：总数0，成功0，失败0" in summary
+    assert "状态：完成（无任务）" in summary
+    assert "批次执行：0.000s" in summary
+
+
+def test_backup_auto_retains_failure_detail_and_reports_partial_errors() -> None:
+    app_config = replace(config_module.load_config(), timing_log_enabled=True)
+    root = Path(app_config.output_dir)
+    thread = root / "101_201"
+
+    def fail(*args: object, **kwargs: object) -> None:
+        record_timing_label("缺失楼修补路径", "incremental_fetch_failed")
+        with time_section("缺失楼定点原帖抓取"):
+            raise RuntimeError("抓取超时 nga_passport_cid=secret")
+
+    def recover(*args: object, **kwargs: object) -> None:
+        record_timing_metric("音频下载失败/http_4xx", 2)
+        record_timing_metric("图片下载失败/image_validation", 1)
+        report_warning(
+            WarningCategory.AUDIO_DOWNLOAD,
+            "校验未通过 https://img.nga.cn/a.mp3?token=private（HTTP 404）",
+        )
+        with pytest.raises(ValueError), time_section("图片引用清单增量更新"):
+            raise ValueError("改为完整重建")
+
+    with (
+        use_config_override(app_config),
+        patch(
+            "nga_tools.commands.ankebak.sync_default_forum_watch",
+            return_value=DefaultForumSyncResult((), 0, 0, 0, 0, 0),
+        ),
+        patch("nga_tools.commands.ankebak.NGAThreadConfigs") as configs,
+        patch("nga_tools.commands.ankebak.backup_thread") as backup,
+        _captured_reporter() as output,
+    ):
+        configs.return_value.get_thread_configs.return_value = [_thread_config()]
+        backup.side_effect = fail
+        with pytest.raises(SystemExit) as exc_info:
+            backup_auto({})
+        assert exc_info.value.code == 1
+        assert not AnkebakStateStore().load_states()
+        (first_summary,) = root.glob("batch_timing-*.log")
+        (first_log,) = thread.glob("timing-*.log")
+        backup.side_effect = recover
+        backup_auto({})
+
+    (second_summary,) = set(root.glob("batch_timing-*.log")) - {first_summary}
+    (second_log,) = set(thread.glob("timing-*.log")) - {first_log}
+    first = first_summary.read_text(encoding="utf-8")
+    second = second_summary.read_text(encoding="utf-8")
+    assert "补楼抓取失败：1" in first
+    assert "线程异常：1" in first
+    assert "预期图片下载失败：1\n- image_validation: 1" in second
+    assert "预期音频下载失败：2\n- http_4xx: 2" in second
+    assert "- 图片引用清单增量更新: 1" in second
+    failed_log = first_log.read_text(encoding="utf-8")
+    assert failed_log.count("抓取超时") == 1
+    assert "RuntimeError" in failed_log
+    assert "secret" not in failed_log
+    assert "secret" not in output.getvalue()
+    for path in (second_log, thread / "warnings.log"):
+        text = path.read_text(encoding="utf-8")
+        assert "抓取超时" not in text
+        assert "校验未通过 https://img.nga.cn/a.mp3（HTTP 404）" in text
+        assert "private" not in text
 
 
 def test_backup_auto_completes_backups_after_author_screening_status_error(

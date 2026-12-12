@@ -68,6 +68,16 @@ def test_persistent_http_failures_use_probabilistic_backoff(
             failure_kind="image_store",
             http_status=None,
         ),
+        _retry(
+            "https://example.invalid/invalid",
+            failure_kind="image_validation",
+            http_status=200,
+        ),
+        _retry(
+            "https://example.invalid/index",
+            failure_kind="image_index",
+            http_status=None,
+        ),
         _retry("https://example.invalid/legacy", last_attempt_at=None),
     ],
 )

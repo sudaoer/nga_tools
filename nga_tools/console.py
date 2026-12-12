@@ -147,9 +147,14 @@ class WarningLogReporter:
         self._reporter.info(message)
 
     def warning(self, category: WarningCategory, message: str) -> None:
-        self._reporter.warning(category, message)
-        self._log_file.write(f"警告：{message}\n")
+        from nga_tools.timing import record_timing_warning, safe_log_detail
+
+        detail = safe_log_detail(message)
+        self._reporter.warning(category, detail)
+        self._log_file.write(f"警告：{detail}\n")
         self._log_file.flush()
+        if category != WarningCategory.TASK_FAILURE:
+            record_timing_warning(category.value, detail)
 
     def progress(
         self,

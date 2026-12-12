@@ -213,6 +213,31 @@ def test_audio_mapping_lookup_falls_back_to_other_domain_alias(
     )
 
 
+def test_audio_alias_lookup_reuses_direct_matches_across_batches(tmp_path: Path) -> None:
+    output = tmp_path / "output"
+    old = [_audio_url(f"track{i}") for i in range(5)]
+    new = [_audio_url(f"track{i}", host="img.nga.cn") for i in range(5)]
+    audio_store._upsert_audio_mappings(
+        output,
+        [
+            audio_store.AudioMapping(url, f"audio_unique/{i}.mp3", "a" * 64, 100, 1.0)
+            for i, url in enumerate(old)
+        ],
+    )
+    with (
+        patch("nga_tools.core.sqlite.SQLITE_MAX_VARIABLES", 2),
+        patch(
+            "nga_tools.backup.audio_store._mapping_path_is_valid", return_value=True
+        ) as validate,
+    ):
+        mappings = audio_store.audio_mappings_for_urls(output, [*new, old[0]])
+    assert validate.call_count == len(old)
+    assert set(mappings) == {*new, old[0]}
+    for i, url in enumerate(new):
+        assert mappings[url].url == url
+        assert mappings[url].unique_rel_path == f"audio_unique/{i}.mp3"
+
+
 def test_download_audio_tasks_rejects_invalid_payload(tmp_path: Path) -> None:
     output_root = tmp_path / "output"
     url = _audio_url("invalid")

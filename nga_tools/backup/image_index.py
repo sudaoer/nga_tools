@@ -104,6 +104,7 @@ class ImageIndexStore:
             ) as connection:
                 configure_connection(connection)
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
                     if new_database:
                         ensure_storage_metadata(connection, role="image_index")
                     else:
@@ -277,34 +278,9 @@ class ImageIndexStore:
         connection: sqlite3.Connection,
         normalized_urls: list[str],
     ) -> dict[str, ImageMapping]:
-        mappings: dict[str, ImageMapping] = {}
-        found_urls: set[str] = set()
-        for chunk in iter_in_clause_chunks(normalized_urls):
-            placeholders = ",".join("?" for _ in chunk)
-            rows = connection.execute(
-                f"""
-                SELECT url, unique_rel_path
-                FROM image_mappings
-                WHERE url IN ({placeholders})
-                """,
-                chunk,
-            ).fetchall()
-            for url, unique_rel_path in rows:
-                if isinstance(url, str) and isinstance(unique_rel_path, str):
-                    mappings[url] = self._mapping(url, unique_rel_path)
-                    found_urls.add(url)
-
-        alias_by_url: dict[str, str] = {}
-        alias_urls: set[str] = set()
-        for url in normalized_urls:
-            if url in found_urls:
-                continue
-            alias_url = attachment_url_alias(url)
-            if alias_url is not None:
-                alias_by_url[url] = alias_url
-                alias_urls.add(alias_url)
-        if alias_urls:
-            for chunk in iter_in_clause_chunks(sorted(alias_urls)):
+        def read_paths(urls: list[str]) -> dict[str, str]:
+            paths: dict[str, str] = {}
+            for chunk in iter_in_clause_chunks(urls):
                 placeholders = ",".join("?" for _ in chunk)
                 rows = connection.execute(
                     f"""
@@ -313,20 +289,26 @@ class ImageIndexStore:
                     WHERE url IN ({placeholders})
                     """,
                     chunk,
-                ).fetchall()
-                row_by_url = {
-                    url: unique_rel_path
-                    for url, unique_rel_path in rows
-                    if isinstance(url, str) and isinstance(unique_rel_path, str)
-                }
-                for requested_url, alias_url in alias_by_url.items():
-                    unique_rel_path = row_by_url.get(alias_url)
-                    if unique_rel_path is not None:
-                        mappings[requested_url] = self._mapping(
-                            requested_url,
-                            unique_rel_path,
-                        )
-        return mappings
+                )
+                for url, unique_rel_path in rows:
+                    if isinstance(url, str) and isinstance(unique_rel_path, str):
+                        paths[url] = unique_rel_path
+            return paths
+
+        paths = read_paths(normalized_urls)
+        aliases = {
+            url: alias
+            for url in normalized_urls
+            if url not in paths and (alias := attachment_url_alias(url)) is not None
+        }
+        if aliases:
+            missing = sorted(set(aliases.values()).difference(normalized_urls))
+            extra = read_paths(missing) if missing else {}
+            for url, alias in aliases.items():
+                path = paths.get(alias, extra.get(alias))
+                if path is not None:
+                    paths[url] = path
+        return {url: self._mapping(url, path) for url, path in paths.items()}
 
     def iter_mapping_rows(
         self,

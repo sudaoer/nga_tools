@@ -27,7 +27,7 @@ from nga_tools.core.hashing import hash_object, hash_text
 from nga_tools.timing import record_timing_metric, time_section
 
 
-IMAGE_REFERENCE_EXTRACTOR_VERSION = 2
+IMAGE_REFERENCE_EXTRACTOR_VERSION = 3
 
 
 @dataclass(frozen=True)

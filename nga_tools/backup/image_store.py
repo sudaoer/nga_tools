@@ -69,6 +69,10 @@ class ImageDownloadTask(TypedDict):
     url: str
 
 
+class _InvalidImageContentError(ValueError):
+    pass
+
+
 class StoredImageResult(TypedDict):
     url: str
     unique_path: str
@@ -565,7 +569,11 @@ def _store_image_file_without_mapping(
         with time_image_store_phase("source_inspection"):
             source_inspection = inspect_image_file(source_path)
         if not source_inspection.valid:
-            raise ValueError(f"图片文件无效：{source_path}")
+            if source_inspection.read_error:
+                raise OSError(f"读取图片失败：{source_path}（{source_inspection.error}）")
+            raise _InvalidImageContentError(
+                f"图片文件无效：{source_path}（{source_inspection.error}）"
+            )
         image_hash = _content_hash_for_store(source_path, download_result)
         extension = source_inspection.extension or _image_extension_from_url(
             task["url"]
@@ -778,7 +786,7 @@ class _ImageDownloadPipeline:
             "save_path": str(unique_images_dir()),
             "success": False,
             "error": str(error),
-            "failure_kind": "image_store",
+            "failure_kind": "image_index",
         }
 
     @staticmethod
@@ -786,13 +794,16 @@ class _ImageDownloadPipeline:
         pending: _PendingImageStore,
         error: BaseException,
     ) -> DownloadFileResult:
-        return {
-            "url": pending.image_task["url"],
-            "save_path": str(unique_images_dir()),
-            "success": False,
-            "error": str(error),
-            "failure_kind": "image_store",
-        }
+        return downloads.media_processing_failure(
+            pending.download_result,
+            save_path=str(unique_images_dir()),
+            error=error,
+            failure_kind=(
+                "image_validation"
+                if isinstance(error, _InvalidImageContentError)
+                else "image_store"
+            ),
+        )
 
     @staticmethod
     def _release_remaining_without_progress(

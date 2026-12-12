@@ -220,6 +220,30 @@ class ImageStoreTest:
         assert set(mappings) == {current_url, legacy_url}
         assert mappings[current_url].unique_path == image_path
 
+    def test_alias_batches_look_up_each_url_once(self, tmp_path: Path) -> None:
+        output = tmp_path / "output"
+        store = image_index.ImageIndexStore(output)
+        old = [
+            f"https://img.nga.178.com/attachments/mon_202607/01/{i}.jpg"
+            for i in range(5)
+        ]
+        new = [url.replace("img.nga.178.com", "img.nga.cn") for url in old]
+        paths = [output / "images_unique" / f"{i}.jpg" for i in range(5)]
+        store.upsert_mappings(list(zip(old, paths, strict=True)))
+        with (
+            patch("nga_tools.core.sqlite.SQLITE_MAX_VARIABLES", 2),
+            patch(
+                "nga_tools.backup.image_index.iter_in_clause_chunks",
+                wraps=image_index.iter_in_clause_chunks,
+            ) as chunks,
+        ):
+            mappings = store.mappings_for_urls([*new, old[0]])
+
+        queried = [url for call in chunks.call_args_list for url in call.args[0]]
+        assert sorted(queried) == sorted(old + new)
+        assert set(mappings) == {*new, old[0]}
+        assert [mappings[url].unique_path for url in new] == paths
+
     def test_image_url_claims_share_identity_across_domains(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir_name:
             output_dir = Path(temp_dir_name) / "output"

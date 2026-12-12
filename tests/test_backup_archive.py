@@ -4,9 +4,10 @@ import io
 import json
 import sqlite3
 from collections.abc import Generator, Sequence
-from contextlib import ExitStack, closing, contextmanager, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier, get_ident
 from typing import Callable
 from unittest.mock import patch
 
@@ -40,7 +41,7 @@ from nga_tools.backup.image_pipeline import (
     parse_post_htmls_for_images,
 )
 from nga_tools.backup.models import ParsedPostHtml, PostHtml, PostRecord
-from nga_tools.backup.page_store import fetch_backup_page
+from nga_tools.backup.page_store import fetch_backup_page, fetch_backup_pages
 from nga_tools.backup.post_html import (
     find_missing_lou,
     load_post_htmls_for_records,
@@ -58,7 +59,8 @@ from nga_tools.backup.processing_state import (
 )
 from nga_tools.core.downloads import DownloadFailureKind, DownloadFileResult
 from nga_tools.core.hashing import hash_text
-from nga_tools.ngaclient.client import NGAPageError
+from nga_tools.ngaclient.api_runtime import use_api_runtime
+from nga_tools.ngaclient.client import NGAClient, NGAPageError
 from nga_tools.storage import UnsupportedStorageFormatError
 from nga_tools.timing import use_timing_log
 
@@ -107,11 +109,17 @@ class MutableFakeClient:
         pages: Sequence[int],
         *,
         on_page_complete: Callable[[int, int, int], None] | None = None,
+        on_page_error: Callable[[int, NGAPageError], dict[str, object]] | None = None,
     ) -> dict[int, dict[str, object]]:
         result: dict[int, dict[str, object]] = {}
         total = len(pages)
         for completed, page in enumerate(pages, start=1):
-            result[page] = self.get_page(tid, aid, page)
+            try:
+                result[page] = self.get_page(tid, aid, page)
+            except NGAPageError as error:
+                if on_page_error is None:
+                    raise
+                result[page] = on_page_error(page, error)
             if on_page_complete is not None:
                 on_page_complete(page, completed, total)
         return result
@@ -587,6 +595,73 @@ class SparseAuthorPageTest:
                 {"currentPage": 1, "totalPage": 3, "result": []},
             )
 
+    @pytest.mark.parametrize("shared_runtime", [False, True])
+    def test_full_fetch_uses_concurrent_requests_and_keeps_empty_author_pages(
+        self, shared_runtime: bool
+    ) -> None:
+        client = NGAClient()
+        barrier = Barrier(2)
+        first = {"currentPage": 1, "totalPage": 3, "vrows": 40, "result": []}
+        warning_threads: list[int] = []
+
+        def request(
+            _session: object, tid: int, aid: int, page: int
+        ) -> dict[str, object]:
+            assert (tid, aid) == (123, 456)
+            assert page in {2, 3}
+            barrier.wait(timeout=3)
+            if page == 2:
+                raise NGAPageError(35, "找不到内容 或 没有更多页了")
+            return {**first, "currentPage": page}
+
+        with (
+            patch("nga_tools.ngaclient.client.get_api_concurrency", return_value=2),
+            patch.object(client, "_request_page_with_session", side_effect=request),
+            patch(
+                "nga_tools.backup.page_store.report_warning",
+                side_effect=lambda *_args: warning_threads.append(get_ident()),
+            ),
+            use_api_runtime(2) if shared_runtime else nullcontext(),
+            redirect_stdout(io.StringIO()),
+        ):
+            pages = fetch_backup_pages(client, 123, 456, 3, first)
+
+        assert list(pages) == [1, 2, 3]
+        assert pages[1] is first
+        assert pages[2] == {**first, "currentPage": 2, "msg": "作者筛选空页"}
+        assert pages[3]["currentPage"] == 3
+        assert warning_threads == [get_ident()]
+        assert client.page_cache == {client.page_cache_key(123, 456, 3): pages[3]}
+
+    @pytest.mark.parametrize(
+        ("aid", "message"),
+        [(None, "找不到内容 或 没有更多页了"), (456, "帖子被删除")],
+    )
+    def test_full_fetch_does_not_commit_partial_results_after_page_error(
+        self, tmp_path: Path, aid: int | None, message: str
+    ) -> None:
+        client = NGAClient()
+        thread_dir = tmp_path / "thread"
+
+        def request(
+            _session: object, _tid: int, _aid: int | None, page: int
+        ) -> dict[str, object]:
+            if page == 3:
+                raise NGAPageError(35, message)
+            return {"currentPage": page, "totalPage": 3, "result": []}
+
+        with (
+            patch("nga_tools.ngaclient.client.get_api_concurrency", return_value=2),
+            patch.object(client, "_request_page_with_session", side_effect=request),
+            use_api_runtime(2),
+            pytest.raises(NGAPageError, match=message),
+        ):
+            _run_backup(thread_dir, client, mode="all", aid=aid, write_json=True)
+
+        assert list(client.page_cache) == [client.page_cache_key(123, aid, 1)]
+        assert not (thread_dir / "archive.sqlite3").exists()
+        assert not (thread_dir / "debug_json").exists()
+
 
 class BackupRawArchiveTest:
     def test_backup_entrypoints_use_archive_connection_session(
@@ -656,6 +731,59 @@ class BackupRawArchiveTest:
         maintain.assert_called_once()
         backup_all.assert_called_once()
         backup_sub.assert_called_once()
+
+    def test_local_work_planning_opens_only_read_connections_for_valid_stores(
+        self, tmp_path: Path
+    ) -> None:
+        thread_dir = tmp_path / "123_456"
+        _run_backup(thread_dir, MutableFakeClient())
+        ThreadArchiveStore(thread_dir).cache.ensure_schema()
+        with (
+            patch.object(archive_module, "get_folder", _fake_get_folder(thread_dir)),
+            patch("sqlite3.connect", wraps=sqlite3.connect) as connect,
+        ):
+            assert backup_local_work_kind(123, 456) is None
+
+        assert sorted(call.args[0] for call in connect.call_args_list) == sorted(
+            f"{(thread_dir / db).resolve().as_uri()}?mode=ro"
+            for db in ("archive.sqlite3", "archive_state.sqlite3", "archive_cache.sqlite3")
+        )
+
+    def test_local_work_planning_restores_missing_cache_and_state_schema(
+        self, tmp_path: Path
+    ) -> None:
+        thread_dir = tmp_path / "123_456"
+        _run_backup(thread_dir, MutableFakeClient())
+        store = ThreadArchiveStore(thread_dir)
+        previous = store.state.read_current_pagination_state()
+        store.cache.db_path.unlink(missing_ok=True)
+        with closing(sqlite3.connect(store.state.db_path)) as connection:
+            connection.execute("DROP TABLE backup_current_pagination_state")
+            connection.commit()
+
+        with patch.object(archive_module, "get_folder", _fake_get_folder(thread_dir)):
+            assert backup_local_work_kind(123, 456) is None
+
+        assert store.cache.db_path.is_file()
+        assert previous is not None
+        assert store.state.read_current_pagination_state() == previous
+
+    @pytest.mark.parametrize("db", ["archive_state.sqlite3", "archive_cache.sqlite3"])
+    def test_local_work_planning_rejects_incorrect_store_binding(
+        self, tmp_path: Path, db: str
+    ) -> None:
+        thread_dir = tmp_path / "123_456"
+        _run_backup(thread_dir, MutableFakeClient())
+        ThreadArchiveStore(thread_dir).cache.ensure_schema()
+        with closing(sqlite3.connect(thread_dir / db)) as connection:
+            connection.execute("UPDATE storage_metadata SET source_store_id = 'other'")
+            connection.commit()
+
+        with (
+            patch.object(archive_module, "get_folder", _fake_get_folder(thread_dir)),
+            pytest.raises(UnsupportedStorageFormatError),
+        ):
+            backup_local_work_kind(123, 456)
 
     def test_local_work_planning_rejects_unexpected_archive_table(
         self,
@@ -1119,6 +1247,17 @@ class BackupRawArchiveTest:
 
         assert full_processing_calls == ["full"]
         assert client.get_page_calls == [1, 1]
+
+    @pytest.mark.parametrize("mode", ["all", "sub"])
+    def test_invalid_page_count_does_not_commit_page_data(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        thread_dir = tmp_path / "123_456"
+        client = MutableFakeClient()
+        client.total_page = 0
+        with pytest.raises(ValueError, match="totalPage"):
+            _run_backup(thread_dir, client, mode=mode)
+        assert ThreadArchiveStore(thread_dir).posts.read_page_numbers() == set()
 
     @pytest.mark.parametrize("aid", [456, None])
     def test_second_unchanged_full_backup_reuses_processing_state(
@@ -1895,22 +2034,19 @@ class BackupRawArchiveTest:
         with (
             patch("builtins.print"),
             patch("sys.stdout", new_callable=io.StringIO),
+            pytest.raises(RuntimeError, match="original fetch failed"),
         ):
-            result = (
-                archive_processing_module._try_incremental_exact_missing_floor_repair(
-                    client,
-                    store,
-                    123,
-                    456,
-                    page_count=1,
-                    author_total_lou_count=4,
-                    expected_snapshot=snapshot,
-                    missing_floor_retry_mode="immediate",
-                )
+            archive_processing_module._try_incremental_exact_missing_floor_repair(
+                client,
+                store,
+                123,
+                456,
+                page_count=1,
+                author_total_lou_count=4,
+                expected_snapshot=snapshot,
+                missing_floor_retry_mode="immediate",
             )
 
-        assert result is not None
-        assert result.succeeded
         assert store.floor_maps.read_floor_map() == floor_map_before
         assert (
             store.state.read_backup_processing_snapshot()
@@ -2628,6 +2764,47 @@ class BackupRawArchiveTest:
             ).fetchone()
         assert page_two == (2,)
         assert page_three == (3,)
+
+    @pytest.mark.parametrize("aid", [None, 456])
+    @pytest.mark.parametrize("keep_state", [True, False])
+    def test_incremental_refresh_starts_at_last_live_tail_after_regrowth(
+        self, tmp_path: Path, aid: int | None, keep_state: bool
+    ) -> None:
+        thread_dir = tmp_path / "thread"
+        client = PagedFakeClient(
+            {
+                1: [{"lou": 1, "pid": 1001, "content": "首页"}],
+                2: [{"lou": 2, "pid": 1002, "content": "第二页"}],
+                3: [{"lou": 3, "pid": 1003, "content": "历史第三页"}],
+            },
+            total_page=3,
+            vrows=4,
+        )
+        _run_backup(thread_dir, client, mode="all", aid=aid)
+        client.total_page = 2
+        client.vrows = 3
+        client.empty_page_numbers.add(3)
+        _run_backup(thread_dir, client, aid=aid)
+        store = ThreadArchiveStore(thread_dir)
+        assert store.posts.read_page_numbers() == {1, 2, 3}
+        if not keep_state:
+            store.state.db_path.unlink()
+
+        client.total_page = 3
+        client.vrows = 4
+        client.empty_page_numbers.clear()
+        client.pages_by_page[2][0].update(pid=2002, content="新增回复")
+        client.pages_by_page[3][0].update(pid=2003, content="新尾页")
+        client.get_page_calls.clear()
+        _run_backup(thread_dir, client, aid=aid, allow_unchanged_author_fast_path=True)
+
+        assert client.get_page_calls == [2, 3]
+        records = store.posts.read_effective_post_records()
+        assert [record["post"]["pid"] for record in records] == [1001, 2002, 2003]
+        with closing(sqlite3.connect(store.db_path)) as connection:
+            assert connection.execute(
+                "SELECT COUNT(*) FROM post_versions WHERE pid IN (1002, 1003)"
+            ).fetchone() == (2,)
 
     def test_tail_refresh_failure_does_not_commit_probe_page(
         self,

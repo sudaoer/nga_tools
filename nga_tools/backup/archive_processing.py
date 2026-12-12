@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal, Optional
 
+import requests
+
 import nga_tools.config as config
 from nga_tools.backup import archive_image_processing
 from nga_tools.backup.archive_processing_models import ArchiveIncrementalChanges
@@ -14,11 +16,12 @@ from nga_tools.backup.floor_map import (
     AuthorPostRef,
     FloorMapBuildResult,
     FloorLabels,
-    build_and_save_floor_map,
+    build_floor_map,
     find_missing_author_lous,
     load_floor_map_build_result_if_current,
     load_floor_labels_from_archive,
     recover_exact_missing_posts_from_original_pages,
+    save_floor_map,
 )
 from nga_tools.backup.floor_models import (
     FLOOR_MAP_GENERATION_VERSION,
@@ -28,7 +31,6 @@ from nga_tools.backup.floor_models import (
 from nga_tools.backup.image_reference_cache import (
     IMAGE_REFERENCE_EXTRACTOR_VERSION,
 )
-from nga_tools.backup.image_store import ImageDownloadTask
 from nga_tools.backup.models import PostRecord
 from nga_tools.backup.missing_floor_retry import (
     MissingFloorRetrySelection,
@@ -54,6 +56,7 @@ from nga_tools.backup.processing_state import (
 )
 from nga_tools.console import WarningCategory, report_info, report_warning
 from nga_tools.ngaclient import NGAClient
+from nga_tools.ngaclient.client import NGAPageError
 from nga_tools.timing import record_timing_label, record_timing_metric, time_section
 
 
@@ -137,7 +140,7 @@ def select_missing_floor_retries_for_archive(
         else {}
     )
     app_config = config.get_config()
-    selection = select_missing_floor_retries(
+    return select_missing_floor_retries(
         missing_lous,
         next_postdates_by_gap_end=next_postdates,
         retries=retries,
@@ -151,9 +154,47 @@ def select_missing_floor_retries_for_archive(
         ),
         force=mode == "immediate",
     )
+
+
+def has_actionable_missing_floor_retries(
+    archive_store: ThreadArchiveStore,
+    tid: int,
+    aid: int,
+    snapshot: BackupProcessingSnapshot,
+    due_lous: tuple[int, ...],
+) -> bool:
+    if not due_lous:
+        return False
+    try:
+        locators = archive_store.floor_maps.read_exact_missing_floor_locators(
+            due_lous,
+            tid=tid,
+            aid=aid,
+            expected_archive_revision=snapshot.change_state.archive_revision,
+            expected_floor_map_revision=snapshot.change_state.floor_map_revision,
+        )
+    except ValueError:
+        return True
+    return (
+        locators.fallback_reason is not None
+        or bool(locators.exact_original_lou_by_author_lou)
+    )
+
+
+def _record_missing_floor_selection(
+    selection: MissingFloorRetrySelection,
+    unlocatable_lous: frozenset[int] = frozenset(),
+) -> None:
+    due = set(selection.due_lous)
+    attempted = due - unlocatable_lous
+    record_timing_metric("待恢复缺失楼数", len(due) + len(selection.deferred_lous))
     record_timing_metric("缺失楼连续缺口组数", len(selection.gaps))
-    record_timing_metric("本次重试缺失楼数", len(selection.due_lous))
-    record_timing_metric("本次重试缺口组数", len(selection.due_gaps))
+    record_timing_metric("缺少定位点楼数", len(due & unlocatable_lous))
+    record_timing_metric("本次重试缺失楼数", len(attempted))
+    record_timing_metric(
+        "本次重试缺口组数",
+        sum(not attempted.isdisjoint(gap.author_lous) for gap in selection.due_gaps),
+    )
     record_timing_metric("概率延后缺失楼数", len(selection.deferred_lous))
     record_timing_metric("概率延后缺口组数", len(selection.deferred_gaps))
     record_timing_metric("缺失楼重试共享调度组数", int(bool(selection.gaps)))
@@ -161,19 +202,11 @@ def select_missing_floor_retries_for_archive(
         "缺失楼重试共享调度放行组数",
         int(bool(selection.due_gaps)),
     )
-    return selection
 
 
 def _record_empty_missing_floor_retry() -> None:
     record_timing_label("缺失楼修补路径", "empty")
-    record_timing_metric("待恢复缺失楼数", 0)
-    record_timing_metric("缺失楼连续缺口组数", 0)
-    record_timing_metric("本次重试缺失楼数", 0)
-    record_timing_metric("本次重试缺口组数", 0)
-    record_timing_metric("概率延后缺失楼数", 0)
-    record_timing_metric("概率延后缺口组数", 0)
-    record_timing_metric("缺失楼重试共享调度组数", 0)
-    record_timing_metric("缺失楼重试共享调度放行组数", 0)
+    _record_missing_floor_selection(MissingFloorRetrySelection((), (), ()))
     record_timing_metric("本次恢复缺失楼数", 0)
     record_timing_metric("增量修补待办数", 0)
     record_timing_metric("增量修补原帖页数", 0)
@@ -188,14 +221,24 @@ def _store_missing_floor_attempt_result(
     unresolved_lous: list[int],
     attempted_lous: tuple[int, ...],
     attempted_at: datetime.datetime,
+    unlocatable_lous: frozenset[int] = frozenset(),
 ) -> None:
+    # 首次定位时建立待办，缺少定位点的旧待办保留上次尝试时间。
+    pending = {
+        retry.author_lou for retry in snapshot.pending_missing_floor_retries
+    }
     retries_after = pending_missing_floor_retries_after_attempt(
         snapshot.pending_missing_floor_retries,
         unresolved_lous=unresolved_lous,
-        attempted_lous=attempted_lous,
+        attempted_lous=tuple(
+            lou
+            for lou in attempted_lous
+            if lou not in unlocatable_lous or lou not in pending
+        ),
         attempted_at=attempted_at,
     )
-    archive_store.state.replace_pending_missing_floor_retries(retries_after)
+    if retries_after != snapshot.pending_missing_floor_retries:
+        archive_store.state.replace_pending_missing_floor_retries(retries_after)
 
 
 def _build_floor_map_for_post_refs(
@@ -224,7 +267,7 @@ def _build_floor_map_for_post_refs(
                 report_info("楼层映射输入未变化，复用数据库中的已有映射。")
                 return FloorMapProcessingResult(current_result, cacheable=True)
         return FloorMapProcessingResult(
-            build_and_save_floor_map(
+            build_floor_map(
                 client,
                 archive_store,
                 tid,
@@ -237,6 +280,11 @@ def _build_floor_map_for_post_refs(
             cacheable=True,
         )
     except Exception as error:
+        request_failed = isinstance(error, (NGAPageError, requests.RequestException))
+        if request_failed and retry_missing_lou:
+            record_timing_label("缺失楼修补路径", "full_fetch_failed")
+        if missing_lou or request_failed:
+            raise
         report_warning(
             WarningCategory.FLOOR_MAP,
             f"楼层映射生成失败，继续生成备份：{error}",
@@ -292,10 +340,7 @@ def _unresolved_missing_lous_from_archive_records(
 ) -> list[int]:
     if not missing_lous:
         return []
-    present_lous = {
-        record["lou"]
-        for record in archive_store.posts.read_latest_post_record_summaries()
-    }
+    present_lous = set(archive_store.posts.read_effective_post_lous())
     return [lou for lou in missing_lous if lou not in present_lous]
 
 
@@ -322,9 +367,7 @@ def _records_with_recovered_and_missing_posts(
     missing_lous: list[int],
     records: list[PostRecord],
 ) -> _RecordProcessingResult:
-    recovered_result = archive_store.ingest.upsert_recovered_posts(
-        floor_map_result.recovered_missing_posts_by_author_lou
-    )
+    recovered_result = save_floor_map(archive_store, floor_map_result)
     record_timing_metric(
         "本次恢复缺失楼数",
         recovered_result.inserted_count,
@@ -457,7 +500,6 @@ def _try_incremental_exact_missing_floor_repair(
 ) -> _FloorStateRefreshResult | None:
     pending_retries = expected_snapshot.pending_missing_floor_retries
     pending_lous = [retry.author_lou for retry in pending_retries]
-    record_timing_metric("待恢复缺失楼数", len(pending_lous))
     attempted_at = datetime.datetime.now(datetime.timezone.utc)
     retry_selection = select_missing_floor_retries_for_archive(
         archive_store,
@@ -469,8 +511,9 @@ def _try_incremental_exact_missing_floor_repair(
         mode=missing_floor_retry_mode,
     )
     due_lous = retry_selection.due_lous
-    record_timing_metric("增量修补待办数", len(due_lous))
     if not due_lous:
+        _record_missing_floor_selection(retry_selection)
+        record_timing_metric("增量修补待办数", 0)
         record_timing_label("缺失楼修补路径", "incremental_no_due")
         record_timing_metric("本次恢复缺失楼数", 0)
         record_timing_metric("增量修补原帖页数", 0)
@@ -516,40 +559,32 @@ def _try_incremental_exact_missing_floor_repair(
         record_timing_metric("增量楼层映射更新数", 0)
         return None
 
+    _record_missing_floor_selection(retry_selection, locator_read.unlocatable_lous)
+    exact = locator_read.exact_original_lou_by_author_lou
+    record_timing_metric("增量修补待办数", len(exact))
+    if not exact:
+        record_timing_label("缺失楼修补路径", "incremental_no_anchor")
+        record_timing_metric("本次恢复缺失楼数", 0)
+        record_timing_metric("增量修补原帖页数", 0)
+        record_timing_metric("增量修补恢复数", 0)
+        record_timing_metric("增量楼层映射更新数", 0)
+        return _FloorStateRefreshResult(True, expected_snapshot, frozenset(), frozenset())
+
     try:
         with time_section("缺失楼定点原帖抓取"):
             recovered_posts = recover_exact_missing_posts_from_original_pages(
                 client,
                 tid,
-                locator_read.exact_original_lou_by_author_lou,
+                exact,
             )
-    except Exception as error:
-        report_warning(
-            WarningCategory.FLOOR_MAP,
-            f"缺失楼定点原帖抓取失败，保留待办：{error}",
-        )
+    except Exception:
         record_timing_label("缺失楼修补路径", "incremental_fetch_failed")
         record_timing_metric("本次恢复缺失楼数", 0)
         record_timing_metric("增量修补恢复数", 0)
         record_timing_metric("增量楼层映射更新数", 0)
-        return _FloorStateRefreshResult(
-            True,
-            expected_snapshot,
-            frozenset(),
-            frozenset(),
-        )
+        raise
 
     record_timing_label("缺失楼修补路径", "incremental_exact")
-    record_timing_metric("增量修补恢复数", len(recovered_posts))
-    with time_section("缺失楼增量正文写入"):
-        recovered_result = archive_store.ingest.upsert_recovered_posts(
-            recovered_posts
-        )
-    record_timing_metric(
-        "本次恢复缺失楼数",
-        recovered_result.inserted_count,
-    )
-
     recovered_floor_rows = {
         author_lou: (
             recovered_post["original_lou"],
@@ -557,30 +592,37 @@ def _try_incremental_exact_missing_floor_repair(
         )
         for author_lou, recovered_post in recovered_posts.items()
     }
-    with time_section("缺失楼映射局部更新"):
-        floor_update = archive_store.floor_maps.mark_missing_floor_entries_recovered(
-            recovered_floor_rows,
-            expected_floor_map_revision=(
-                expected_snapshot.change_state.floor_map_revision
-            ),
-        )
+    with archive_store.write_connection() as connection, connection:
+        connection.execute("BEGIN")
+        with time_section("缺失楼映射局部更新"):
+            floor_update = archive_store.floor_maps.mark_missing_floor_entries_recovered(
+                recovered_floor_rows,
+                expected_floor_map_revision=(
+                    expected_snapshot.change_state.floor_map_revision
+                ),
+                transaction=connection,
+            )
+        if not floor_update.succeeded:
+            report_warning(
+                WarningCategory.FLOOR_MAP,
+                "缺失楼映射在增量修补期间发生变化，改为完整处理。",
+            )
+            record_timing_label("缺失楼修补路径", "incremental_write_conflict")
+            return _FloorStateRefreshResult(
+                False, expected_snapshot, frozenset(), frozenset()
+            )
+        with time_section("缺失楼增量正文写入"):
+            recovered_result = archive_store.ingest.upsert_recovered_posts(
+                recovered_posts,
+                transaction=connection,
+            )
+    record_timing_metric("增量修补恢复数", len(recovered_posts))
+    record_timing_metric("本次恢复缺失楼数", recovered_result.inserted_count)
     record_timing_metric("增量楼层映射更新数", floor_update.updated_count)
-    if not floor_update.succeeded:
-        report_warning(
-            WarningCategory.FLOOR_MAP,
-            "缺失楼映射在增量修补期间发生变化，改为完整处理。",
-        )
-        record_timing_label("缺失楼修补路径", "incremental_write_conflict")
-        return _FloorStateRefreshResult(
-            False,
-            expected_snapshot,
-            recovered_result.effective_changed_lous,
-            recovered_result.effective_added_lous,
-        )
 
     recovered_lous = set(recovered_posts)
     attempted_unresolved_lous = [
-        author_lou for author_lou in due_lous if author_lou not in recovered_lous
+        author_lou for author_lou in exact if author_lou not in recovered_lous
     ]
     with time_section("缺失楼待办局部更新"):
         pending_updated = archive_store.state.apply_missing_floor_retry_attempt(
@@ -647,7 +689,6 @@ def _refresh_author_floor_state(
         archive_store,
         missing_lous,
     )
-    record_timing_metric("待恢复缺失楼数", len(unresolved_missing_lous))
     attempted_at = datetime.datetime.now(datetime.timezone.utc)
     retry_selection = select_missing_floor_retries_for_archive(
         archive_store,
@@ -659,6 +700,7 @@ def _refresh_author_floor_state(
         mode=missing_floor_retry_mode,
     )
     if not unresolved_missing_lous and not commit_even_if_unchanged:
+        _record_missing_floor_selection(retry_selection)
         record_timing_metric("本次恢复缺失楼数", 0)
         _store_missing_floor_attempt_result(
             archive_store,
@@ -684,10 +726,11 @@ def _refresh_author_floor_state(
             missing_lous,
             retry_selection.due_lous,
         )
+    _record_missing_floor_selection(
+        retry_selection, floor_processing.build_result.unlocatable_lous
+    )
     with time_section("恢复正文事务写入"):
-        recovered_result = archive_store.ingest.upsert_recovered_posts(
-            floor_processing.build_result.recovered_missing_posts_by_author_lou
-        )
+        recovered_result = save_floor_map(archive_store, floor_processing.build_result)
     record_timing_metric(
         "本次恢复缺失楼数",
         recovered_result.inserted_count,
@@ -711,6 +754,7 @@ def _refresh_author_floor_state(
         unresolved_lous=unresolved_after,
         attempted_lous=retry_selection.due_lous,
         attempted_at=attempted_at,
+        unlocatable_lous=floor_processing.build_result.unlocatable_lous,
     )
     with time_section("处理状态快照重读"):
         snapshot = archive_store.state.read_backup_processing_snapshot()
@@ -1001,9 +1045,9 @@ class _ProcessingStateReuseAttempt:
             self._tid,
             self._aid,
             self._archive_store,
+            snapshot=snapshot,
             post_overlays_hash=post_overlays_hash,
             post_version_selections_hash=post_version_selections_hash,
-            pending_image_retries=snapshot.pending_image_retries,
         ):
             return ProcessingStateReuseResult(
                 False,
@@ -1018,30 +1062,14 @@ class _ProcessingStateReuseAttempt:
         self,
         snapshot: BackupProcessingSnapshot,
     ) -> ProcessingStateReuseResult:
-        if snapshot.image_state is None:
-            raise RuntimeError("图片引用状态复用缺少图片状态。")
         record_timing_label(
             "图片引用状态复用结果",
             "image_collection_hit",
         )
         record_timing_label("图片引用处理模式", "hit")
         report_info("归档与派生输入未变化，跳过完整处理。")
-        pending_tasks: list[ImageDownloadTask] = [
-            {"url": retry.url} for retry in snapshot.pending_image_retries
-        ]
-        with time_section("未完成图片重试"):
-            download_result = (
-                archive_image_processing.download_images_with_retry_policy(
-                    self._tid,
-                    self._aid,
-                    pending_tasks,
-                    snapshot.pending_image_retries,
-                    force=False,
-                )
-            )
-        if self._archive_store.state.replace_pending_images_for_image_state(
-            snapshot.image_state,
-            download_result.pending_image_retries,
+        if archive_image_processing.retry_archived_images(
+            self._tid, self._aid, self._archive_store, snapshot,
         ):
             return ProcessingStateReuseResult(
                 True,
@@ -1175,13 +1203,11 @@ def run_full_processing(
             unresolved_missing_lous = [
                 lou for lou in missing_lous if lou not in present_lous
             ]
-            record_timing_metric(
-                "待恢复缺失楼数",
-                len(unresolved_missing_lous),
-            )
         retry_snapshot = archive_store.state.read_backup_processing_snapshot()
         attempted_at = datetime.datetime.now(datetime.timezone.utc)
         if aid is None:
+            record_timing_metric("待恢复缺失楼数", len(unresolved_missing_lous))
+            retry_selection = None
             retry_missing_lous: tuple[int, ...] | None = None
         else:
             retry_selection = select_missing_floor_retries_for_archive(
@@ -1204,6 +1230,10 @@ def run_full_processing(
                 missing_lous,
                 retry_missing_lous,
             )
+        if retry_selection is not None:
+            _record_missing_floor_selection(
+                retry_selection, floor_map_processing.build_result.unlocatable_lous
+            )
         with time_section("恢复正文写入与缺失楼合并"):
             record_processing = _records_with_recovered_and_missing_posts(
                 archive_store,
@@ -1218,6 +1248,7 @@ def run_full_processing(
                 unresolved_lous=record_processing.unresolved_missing_lous,
                 attempted_lous=retry_missing_lous or (),
                 attempted_at=attempted_at,
+                unlocatable_lous=floor_map_processing.build_result.unlocatable_lous,
             )
 
     with time_section("正文解析与图片处理"):
@@ -1267,7 +1298,7 @@ def reuse_processing_state_after_page_refresh(
             )
         if repaired_floor_entries:
             report_info(
-                f"已根据本地匿名正文修复{repaired_floor_entries}条楼层映射。"
+                f"已核对本地正文并修复{repaired_floor_entries}条楼层映射。"
             )
             processing_snapshot = None
     record_timing_metric(

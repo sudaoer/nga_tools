@@ -44,6 +44,7 @@ from nga_tools.ngaclient import is_thread_status_abnormal_error
 from nga_tools.timing import (
     BatchTimingCollector,
     TimingSnapshot,
+    safe_log_detail,
     use_timing_log,
     write_batch_timing_summary,
 )
@@ -327,10 +328,12 @@ def _print_thread_batch_summary(
         )
     if hidden_threads:
         for thread_config, error in hidden_threads:
-            report_info(f"状态异常：{thread_config_label(thread_config)}：{error}")
+            detail = safe_log_detail(str(error))
+            report_info(f"状态异常：{thread_config_label(thread_config)}：{detail}")
     if unexpected_failures:
         for thread_config, error in unexpected_failures:
-            report_info(f"失败：{thread_config_label(thread_config)}：{error}")
+            detail = safe_log_detail(str(error))
+            report_info(f"失败：{thread_config_label(thread_config)}：{detail}")
     return unexpected_failures, hidden_threads
 
 
@@ -355,6 +358,7 @@ def run_thread_config_batch(
     forum_sync_timing: ForumSyncTimingSnapshot | None = None,
     planning_seconds: float | None = None,
     water_level_seconds: float | None = None,
+    on_summary_written: Callable[[], None] | None = None,
     raise_on_failure: bool = True,
 ) -> ThreadBatchResult:
     if worker_count <= 0:
@@ -470,6 +474,8 @@ def run_thread_config_batch(
                 queue_metrics.max_config_start_wait_seconds
             ),
         )
+        if on_summary_written is not None:
+            on_summary_written()
 
     for _, message in sorted(successes, key=lambda item: item[0]):
         report_info(message)

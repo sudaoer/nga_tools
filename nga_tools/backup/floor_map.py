@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Optional, cast
@@ -9,6 +10,7 @@ from typing import Optional, cast
 import requests
 
 from nga_tools.backup.archive_store import ThreadArchiveStore
+from nga_tools.backup.archive_store_models import RecoveredPostsUpsertResult
 from nga_tools.console import (
     WarningCategory,
     report_info,
@@ -160,26 +162,25 @@ def find_missing_author_lous(
     return missing_lous
 
 
-def _write_floor_map(
+def save_floor_map(
     archive_store: ThreadArchiveStore,
-    tid: int,
-    aid: int,
-    entries: Sequence[FloorMapEntry],
-    *,
-    input_signature: str,
-) -> None:
-    archive_store.floor_maps.replace_floor_map(
-        StoredFloorMap(
-            version=FLOOR_MAP_VERSION,
-            generation_version=FLOOR_MAP_GENERATION_VERSION,
-            algorithm=FLOOR_MAP_HASH_ALGORITHM,
-            tid=tid,
-            aid=aid,
-            input_signature=input_signature,
-            entries=list(entries),
+    result: FloorMapBuildResult,
+) -> RecoveredPostsUpsertResult:
+    posts = result.recovered_missing_posts_by_author_lou
+    if result.floor_map is None:
+        return archive_store.ingest.upsert_recovered_posts(posts)
+    with archive_store.write_connection() as connection, connection:
+        connection.execute("BEGIN")
+        archive_store.floor_maps.replace_floor_map(
+            result.floor_map,
+            transaction=connection,
         )
-    )
+        recovered = archive_store.ingest.upsert_recovered_posts(
+            posts,
+            transaction=connection,
+        )
     report_info(f"已写入楼层映射：{archive_store.db_path}")
+    return recovered
 
 
 def _floor_labels_from_entries(entries: Sequence[FloorMapEntry]) -> FloorLabels:
@@ -321,6 +322,31 @@ def build_and_save_floor_map(
     retry_missing_author_lous: Sequence[int] | None = None,
     strict: bool = True,
 ) -> FloorMapBuildResult:
+    result = build_floor_map(
+        client,
+        archive_store,
+        tid,
+        aid,
+        author_posts,
+        missing_author_lous,
+        retry_missing_author_lous=retry_missing_author_lous,
+        strict=strict,
+    )
+    save_floor_map(archive_store, result)
+    return result
+
+
+def build_floor_map(
+    client: NGAClient,
+    archive_store: ThreadArchiveStore,
+    tid: int,
+    aid: int,
+    author_posts: Sequence[AuthorPostRef],
+    missing_author_lous: Sequence[int],
+    *,
+    retry_missing_author_lous: Sequence[int] | None = None,
+    strict: bool = True,
+) -> FloorMapBuildResult:
     if not author_posts:
         raise RuntimeError("没有可用于生成楼层映射的只看作者帖子。")
 
@@ -413,13 +439,6 @@ def build_and_save_floor_map(
         original_posts_by_lou,
     )
 
-    _write_floor_map(
-        archive_store,
-        tid,
-        aid,
-        finalized.entries,
-        input_signature=input_signature,
-    )
     return FloorMapBuildResult(
         floor_labels=FloorLabels(
             original_lou_by_author_lou=(
@@ -433,6 +452,16 @@ def build_and_save_floor_map(
         recovered_missing_posts_by_author_lou=(
             finalized.recovered_missing_posts_by_author_lou
         ),
+        floor_map=StoredFloorMap(
+            version=FLOOR_MAP_VERSION,
+            generation_version=FLOOR_MAP_GENERATION_VERSION,
+            algorithm=FLOOR_MAP_HASH_ALGORITHM,
+            tid=tid,
+            aid=aid,
+            input_signature=input_signature,
+            entries=finalized.entries,
+        ),
+        unlocatable_lous=missing_inference.unlocatable_lous,
     )
 
 
@@ -1394,8 +1423,11 @@ def _infer_missing_original_lous(
 
     mapped_author_lous = sorted(original_lou_by_author_lou)
     if not mapped_author_lous:
-        return MissingOriginalInference(inferred, existing_candidates)
+        return MissingOriginalInference(
+            inferred, existing_candidates, frozenset(missing_author_lous)
+        )
 
+    unlocatable_lous: set[int] = set()
     missing_lous = sorted(set(missing_author_lous))
     ordered_missing_lous = sorted(
         missing_lous,
@@ -1405,9 +1437,9 @@ def _infer_missing_original_lous(
         if missing_lou in original_lou_by_author_lou or missing_lou in inferred:
             continue
 
-        prev_candidates = [lou for lou in mapped_author_lous if lou < missing_lou]
-        next_candidates = [lou for lou in mapped_author_lous if lou > missing_lou]
-        if not prev_candidates or not next_candidates:
+        next_index = bisect_left(mapped_author_lous, missing_lou)
+        if next_index == 0 or next_index == len(mapped_author_lous):
+            unlocatable_lous.add(missing_lou)
             existing_candidate_lous = existing_candidates.get(missing_lou)
             if existing_candidate_lous:
                 candidates[missing_lou] = existing_candidate_lous
@@ -1418,8 +1450,8 @@ def _infer_missing_original_lous(
                 )
             continue
 
-        prev_author_lou = prev_candidates[-1]
-        next_author_lou = next_candidates[0]
+        prev_author_lou = mapped_author_lous[next_index - 1]
+        next_author_lou = mapped_author_lous[next_index]
         author_gap_lous = [
             lou for lou in missing_lous if prev_author_lou < lou < next_author_lou
             and lou not in original_lou_by_author_lou
@@ -1499,4 +1531,4 @@ def _infer_missing_original_lous(
         ):
             candidates[author_lou] = candidate_lous
 
-    return MissingOriginalInference(inferred, candidates)
+    return MissingOriginalInference(inferred, candidates, frozenset(unlocatable_lous))

@@ -438,7 +438,9 @@ class NGAClient:
         pages: Sequence[int],
         *,
         on_page_complete: PageProgressCallback | None = None,
+        on_page_error: Callable[[int, NGAPageError], PageData] | None = None,
     ) -> dict[int, PageData]:
+        """按请求顺序返回页面。回调在调用线程执行，错误回调补出的页面不进入缓存。"""
         ordered_pages = list(dict.fromkeys(pages))
         for page in ordered_pages:
             if page < 1:
@@ -448,83 +450,81 @@ class NGAClient:
         if total == 0:
             return {}
 
-        cached_pages: dict[int, PageData] = {}
+        results: dict[int, PageData] = {}
         missing_pages: list[int] = []
         for page in ordered_pages:
             cached = self.page_cache.get(self.page_cache_key(tid, aid, page))
             if cached is None:
                 missing_pages.append(page)
             else:
-                cached_pages[page] = cached
+                results[page] = cached
 
         completed = 0
         if on_page_complete is not None:
             for page in ordered_pages:
-                if page not in cached_pages:
+                if page not in results:
                     continue
                 completed += 1
                 on_page_complete(page, completed, total)
 
-        fetched_pages: dict[int, PageData] = {}
+        fetched_pages: dict[str, PageData] = {}
+
+        def fetch_with_session(
+            session: requests.Session,
+            page: int,
+        ) -> PageData | NGAPageError:
+            try:
+                return self._request_page_with_session(session, tid, aid, page)
+            except NGAPageError as error:
+                if on_page_error is None:
+                    raise
+                return error
+
+        def complete(page: int, result: PageData | NGAPageError) -> None:
+            nonlocal completed
+            if isinstance(result, NGAPageError):
+                if on_page_error is None:
+                    raise result
+                results[page] = on_page_error(page, result)
+            else:
+                results[page] = result
+                fetched_pages[self.page_cache_key(tid, aid, page)] = result
+            completed += 1
+            if on_page_complete is not None:
+                on_page_complete(page, completed, total)
+
         worker_count = min(get_api_concurrency(), len(missing_pages))
         if worker_count <= 1 or not self._parallel_page_fetch_enabled:
             for page in missing_pages:
-                fetched_pages[page] = self._request_page(tid, aid, page)
-                completed += 1
-                if on_page_complete is not None:
-                    on_page_complete(page, completed, total)
+                complete(page, fetch_with_session(self.session, page))
         elif (runtime := current_api_runtime()) is not None:
-            def fetch_runtime_page(
-                session: requests.Session,
-                page: int,
-            ) -> PageData:
-                return self._request_page_with_session(session, tid, aid, page)
-
             for page, page_data in runtime.map_unordered(
                 missing_pages,
-                fetch_runtime_page,
+                fetch_with_session,
             ):
-                fetched_pages[page] = page_data
-                completed += 1
-                if on_page_complete is not None:
-                    on_page_complete(page, completed, total)
+                complete(page, page_data)
         else:
             session_pool = ThreadLocalAPISessionPool()
 
-            def fetch_page(page: int) -> PageData:
-                worker_client = NGAClient(session=session_pool.session())
-                worker_client.base_url = self.base_url
-                return worker_client._request_page(tid, aid, page)
+            def fetch_page(page: int) -> PageData | NGAPageError:
+                return fetch_with_session(session_pool.session(), page)
 
             with session_pool:
                 with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                    future_pages: dict[Future[PageData], int] = {
+                    future_pages: dict[Future[PageData | NGAPageError], int] = {
                         executor.submit(fetch_page, page): page
                         for page in missing_pages
                     }
                     try:
                         for future in as_completed(future_pages):
-                            page = future_pages[future]
-                            fetched_pages[page] = future.result()
-                            completed += 1
-                            if on_page_complete is not None:
-                                on_page_complete(page, completed, total)
+                            complete(future_pages[future], future.result())
                     except BaseException:
                         for future in future_pages:
                             future.cancel()
                         raise
 
-        for page, page_data in fetched_pages.items():
-            self.page_cache[self.page_cache_key(tid, aid, page)] = page_data
-
-        return {
-            page: (
-                cached_pages[page]
-                if page in cached_pages
-                else fetched_pages[page]
-            )
-            for page in ordered_pages
-        }
+        self.page_cache.update(fetched_pages)
+        return {page: results[page] for page in ordered_pages}
 
     def iter_pages(
         self,

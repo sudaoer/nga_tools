@@ -21,21 +21,11 @@ class ArchiveFloorMapRepository(ArchiveRepository):
     @staticmethod
     def _repairable_recovered_missing_floor_entries_from_connection(
         connection: sqlite3.Connection,
-    ) -> dict[int, tuple[int, int]]:
+    ) -> dict[int, tuple[int, int | None]]:
         rows = cast(
             list[tuple[object, object, object, object, object]],
             connection.execute(
                 """
-                WITH latest AS (
-                    SELECT
-                        lou,
-                        pid,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY lou
-                            ORDER BY last_seen_at DESC, id DESC
-                        ) AS row_number
-                    FROM post_versions
-                )
                 SELECT
                     floor_map.author_lou,
                     floor_map.original_lou,
@@ -43,9 +33,14 @@ class ArchiveFloorMapRepository(ArchiveRepository):
                     latest.pid,
                     metadata.author_uid
                 FROM floor_map_entries AS floor_map
-                LEFT JOIN latest
-                    ON latest.lou = floor_map.author_lou
-                    AND latest.row_number = 1
+                LEFT JOIN post_versions AS latest
+                    ON latest.id = (
+                        SELECT id
+                        FROM post_versions
+                        WHERE lou = floor_map.author_lou
+                        ORDER BY last_seen_at DESC, id DESC
+                        LIMIT 1
+                    )
                 LEFT JOIN post_latest_metadata AS metadata
                     ON metadata.lou = latest.lou
                     AND metadata.pid = latest.pid
@@ -56,7 +51,7 @@ class ArchiveFloorMapRepository(ArchiveRepository):
             ).fetchall(),
         )
 
-        repairable: dict[int, tuple[int, int]] = {}
+        repairable: dict[int, tuple[int, int | None]] = {}
         for (
             raw_author_lou,
             raw_original_lou,
@@ -84,11 +79,7 @@ class ArchiveFloorMapRepository(ArchiveRepository):
 
             if raw_latest_pid is None:
                 if raw_original_pid is not None:
-                    raise ValueError(
-                        "archive已恢复缺失楼缺少本地正文："
-                        f"author_lou={raw_author_lou}, "
-                        f"original_pid={raw_original_pid}"
-                    )
+                    repairable[raw_author_lou] = (raw_original_lou, None)
                 continue
             if type(raw_latest_pid) is not int or raw_latest_pid <= 0:
                 raise ValueError(
@@ -115,7 +106,7 @@ class ArchiveFloorMapRepository(ArchiveRepository):
 
     def read_repairable_recovered_missing_floor_entries(
         self,
-    ) -> dict[int, tuple[int, int]]:
+    ) -> dict[int, tuple[int, int | None]]:
         self.require_exists()
         with self._read_connection() as connection:
             return self._repairable_recovered_missing_floor_entries_from_connection(
@@ -126,6 +117,7 @@ class ArchiveFloorMapRepository(ArchiveRepository):
         self.require_exists()
         with self._write_connection() as connection:
             with connection:
+                connection.execute("BEGIN")
                 repairable = (
                     self._repairable_recovered_missing_floor_entries_from_connection(
                         connection
@@ -141,9 +133,9 @@ class ArchiveFloorMapRepository(ArchiveRepository):
                         WHERE author_lou = ?
                           AND pid IS NULL
                           AND original_lou = ?
-                          AND original_pid IS NULL
+                          AND original_pid IS NOT ?
                         """,
-                        (original_pid, author_lou, original_lou),
+                        (original_pid, author_lou, original_lou, original_pid),
                     )
                     if cursor.rowcount != 1:
                         raise RuntimeError(
@@ -233,77 +225,81 @@ class ArchiveFloorMapRepository(ArchiveRepository):
             ),
         )
 
-    def replace_floor_map(self, floor_map: StoredFloorMap) -> bool:
+    def replace_floor_map(
+        self,
+        floor_map: StoredFloorMap,
+        *,
+        transaction: sqlite3.Connection | None = None,
+    ) -> bool:
         self._validate_floor_map(floor_map)
         normalized_floor_map = self._normalized_floor_map(floor_map)
         self.require_exists()
-        with self._write_connection() as connection:
-            with connection:
-                try:
-                    current_floor_map = self.read_floor_map_from_connection(connection)
-                except ValueError:
-                    current_floor_map = None
-                if current_floor_map == normalized_floor_map:
-                    return False
-                connection.execute("DELETE FROM floor_map_candidates")
-                connection.execute("DELETE FROM floor_map_entries")
-                connection.execute("DELETE FROM floor_map_state")
+        with self._write_transaction(transaction) as connection:
+            try:
+                current_floor_map = self.read_floor_map_from_connection(connection)
+            except ValueError:
+                current_floor_map = None
+            if current_floor_map == normalized_floor_map:
+                return False
+            connection.execute("DELETE FROM floor_map_candidates")
+            connection.execute("DELETE FROM floor_map_entries")
+            connection.execute("DELETE FROM floor_map_state")
+            connection.execute(
+                """
+                INSERT INTO floor_map_state (
+                    singleton,
+                    tid,
+                    aid,
+                    format_version,
+                    generation_version,
+                    hash_algorithm,
+                    input_signature
+                )
+                VALUES (1, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    normalized_floor_map.tid,
+                    normalized_floor_map.aid,
+                    normalized_floor_map.version,
+                    normalized_floor_map.generation_version,
+                    normalized_floor_map.algorithm,
+                    normalized_floor_map.input_signature,
+                ),
+            )
+            for entry in normalized_floor_map.entries:
+                author_lou = entry["author_lou"]
                 connection.execute(
                     """
-                    INSERT INTO floor_map_state (
-                        singleton,
-                        tid,
-                        aid,
-                        format_version,
-                        generation_version,
-                        hash_algorithm,
-                        input_signature
+                    INSERT INTO floor_map_entries (
+                        author_lou,
+                        pid,
+                        original_lou,
+                        original_pid
                     )
-                    VALUES (1, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?)
                     """,
                     (
-                        normalized_floor_map.tid,
-                        normalized_floor_map.aid,
-                        normalized_floor_map.version,
-                        normalized_floor_map.generation_version,
-                        normalized_floor_map.algorithm,
-                        normalized_floor_map.input_signature,
+                        author_lou,
+                        entry["pid"],
+                        entry["original_lou"],
+                        entry.get("original_pid"),
                     ),
                 )
-                for entry in normalized_floor_map.entries:
-                    author_lou = entry["author_lou"]
+                for candidate_index, original_lou in enumerate(
+                    entry.get("candidate_original_lous", [])
+                ):
                     connection.execute(
                         """
-                        INSERT INTO floor_map_entries (
+                        INSERT INTO floor_map_candidates (
                             author_lou,
-                            pid,
-                            original_lou,
-                            original_pid
+                            candidate_index,
+                            original_lou
                         )
-                        VALUES (?, ?, ?, ?)
+                        VALUES (?, ?, ?)
                         """,
-                        (
-                            author_lou,
-                            entry["pid"],
-                            entry["original_lou"],
-                            entry.get("original_pid"),
-                        ),
+                        (author_lou, candidate_index, original_lou),
                     )
-                    for candidate_index, original_lou in enumerate(
-                        entry.get("candidate_original_lous", [])
-                    ):
-                        connection.execute(
-                            """
-                            INSERT INTO floor_map_candidates (
-                                author_lou,
-                                candidate_index,
-                                original_lou
-                            )
-                            VALUES (?, ?, ?)
-                            """,
-                            (author_lou, candidate_index, original_lou),
-                        )
-                self._increment_floor_map_revision(connection)
+            self._increment_floor_map_revision(connection)
         return True
 
     def read_exact_missing_floor_locators(
@@ -400,6 +396,28 @@ class ArchiveFloorMapRepository(ArchiveRepository):
                                 f"archive楼层映射候选author_lou无效：{row!r}"
                             )
                         candidate_author_lous.add(row[0])
+                unlocatable: set[int] = set()
+                if len(entry_rows) < len(requested_lous):
+                    # 已有映射覆盖全部已知楼层时，边界之外的缺口没有两侧定位点。
+                    limits = connection.execute(
+                        """
+                        SELECT
+                            (SELECT MIN(author_lou) FROM floor_map_entries),
+                            (SELECT MAX(author_lou) FROM floor_map_entries),
+                            (SELECT MIN(lou) FROM post_versions),
+                            (SELECT MAX(lou) FROM post_versions),
+                            EXISTS (
+                                SELECT 1 FROM floor_map_entries
+                                WHERE pid IS NOT NULL AND original_lou IS NULL
+                            )
+                        """
+                    ).fetchone()
+                    if limits and not limits[4] and None not in limits[:4]:
+                        lower = min(limits[0], limits[2])
+                        upper = max(limits[1], limits[3])
+                        unlocatable = {
+                            lou for lou in requested_lous if lou < lower or lou > upper
+                        }
             finally:
                 connection.rollback()
 
@@ -414,6 +432,8 @@ class ArchiveFloorMapRepository(ArchiveRepository):
             row = entries_by_author_lou.get(author_lou)
             if author_lou in candidate_author_lous:
                 return ExactMissingFloorLocatorRead({}, "candidate")
+            if row is None and author_lou in unlocatable:
+                continue
             if row is None or row[1] is None:
                 return ExactMissingFloorLocatorRead({}, "no_locator")
             pid, original_lou, original_pid = row
@@ -425,13 +445,14 @@ class ArchiveFloorMapRepository(ArchiveRepository):
             ):
                 return ExactMissingFloorLocatorRead({}, "entry_state")
             exact[author_lou] = original_lou
-        return ExactMissingFloorLocatorRead(exact, None)
+        return ExactMissingFloorLocatorRead(exact, None, frozenset(unlocatable))
 
     def mark_missing_floor_entries_recovered(
         self,
         recovered_by_author_lou: Mapping[int, tuple[int, int]],
         *,
         expected_floor_map_revision: int,
+        transaction: sqlite3.Connection | None = None,
     ) -> PartialFloorMapUpdateResult:
         if (
             type(expected_floor_map_revision) is not int
@@ -450,67 +471,66 @@ class ArchiveFloorMapRepository(ArchiveRepository):
             ):
                 raise ValueError("增量楼层映射恢复字段必须是非负整数。")
         self.require_exists()
-        with self._write_connection() as connection:
-            with connection:
-                revision_row = connection.execute(
+        with self._write_transaction(transaction) as connection:
+            revision_row = connection.execute(
+                """
+                SELECT floor_map_revision
+                FROM archive_change_state
+                WHERE singleton = 1
+                """
+            ).fetchone()
+            if revision_row != (expected_floor_map_revision,):
+                return PartialFloorMapUpdateResult(False, 0)
+            if not rows:
+                return PartialFloorMapUpdateResult(True, 0)
+
+            rows_to_update: list[tuple[int, int, int]] = []
+            for author_lou, (original_lou, original_pid) in rows:
+                entry_row = connection.execute(
                     """
-                    SELECT floor_map_revision
-                    FROM archive_change_state
-                    WHERE singleton = 1
-                    """
+                    SELECT pid, original_lou, original_pid
+                    FROM floor_map_entries
+                    WHERE author_lou = ?
+                    """,
+                    (author_lou,),
                 ).fetchone()
-                if revision_row != (expected_floor_map_revision,):
+                candidate_row = connection.execute(
+                    """
+                    SELECT 1
+                    FROM floor_map_candidates
+                    WHERE author_lou = ?
+                    LIMIT 1
+                    """,
+                    (author_lou,),
+                ).fetchone()
+                if candidate_row is not None:
                     return PartialFloorMapUpdateResult(False, 0)
-                if not rows:
-                    return PartialFloorMapUpdateResult(True, 0)
+                if entry_row == (None, original_lou, original_pid):
+                    continue
+                if entry_row != (None, original_lou, None):
+                    return PartialFloorMapUpdateResult(False, 0)
+                rows_to_update.append(
+                    (author_lou, original_lou, original_pid)
+                )
 
-                rows_to_update: list[tuple[int, int, int]] = []
-                for author_lou, (original_lou, original_pid) in rows:
-                    entry_row = connection.execute(
-                        """
-                        SELECT pid, original_lou, original_pid
-                        FROM floor_map_entries
-                        WHERE author_lou = ?
-                        """,
-                        (author_lou,),
-                    ).fetchone()
-                    candidate_row = connection.execute(
-                        """
-                        SELECT 1
-                        FROM floor_map_candidates
-                        WHERE author_lou = ?
-                        LIMIT 1
-                        """,
-                        (author_lou,),
-                    ).fetchone()
-                    if candidate_row is not None:
-                        return PartialFloorMapUpdateResult(False, 0)
-                    if entry_row == (None, original_lou, original_pid):
-                        continue
-                    if entry_row != (None, original_lou, None):
-                        return PartialFloorMapUpdateResult(False, 0)
-                    rows_to_update.append(
-                        (author_lou, original_lou, original_pid)
+            for author_lou, original_lou, original_pid in rows_to_update:
+                cursor = connection.execute(
+                    """
+                    UPDATE floor_map_entries
+                    SET original_pid = ?
+                    WHERE author_lou = ?
+                      AND pid IS NULL
+                      AND original_lou = ?
+                      AND original_pid IS NULL
+                    """,
+                    (original_pid, author_lou, original_lou),
+                )
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        f"增量楼层映射更新行数异常：author_lou={author_lou}"
                     )
-
-                for author_lou, original_lou, original_pid in rows_to_update:
-                    cursor = connection.execute(
-                        """
-                        UPDATE floor_map_entries
-                        SET original_pid = ?
-                        WHERE author_lou = ?
-                          AND pid IS NULL
-                          AND original_lou = ?
-                          AND original_pid IS NULL
-                        """,
-                        (original_pid, author_lou, original_lou),
-                    )
-                    if cursor.rowcount != 1:
-                        raise RuntimeError(
-                            f"增量楼层映射更新行数异常：author_lou={author_lou}"
-                        )
-                if rows_to_update:
-                    self._increment_floor_map_revision(connection)
+            if rows_to_update:
+                self._increment_floor_map_revision(connection)
         return PartialFloorMapUpdateResult(True, len(rows_to_update))
 
     def read_floor_map_from_connection(

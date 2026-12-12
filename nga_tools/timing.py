@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import gzip
 import math
+import os
 import re
+import shutil
+import stat
 import subprocess
 import threading
+import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
@@ -16,12 +21,25 @@ from time import perf_counter
 from typing import TextIO
 
 from nga_tools.config import DEFAULT_TIMING_LOG_RETENTION_DAYS
-from nga_tools.core.atomic import write_text_atomically
+from nga_tools.core.atomic import temporary_sibling_path, write_text_atomically
 from nga_tools.forum.timing import ForumSyncTimingSnapshot
 
 
 _COMMIT_ID_RE = re.compile(r"^[0-9a-f]{40}$")
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_CREDENTIAL_RE = re.compile(
+    r"""(?i)\b(?:cookie|authorization|nga_?passport_?(?:cid|uid)|password|token)"""
+    r"""['"]?\s*[:=：].*"""
+)
+_URL_QUERY_RE = re.compile(r"""(?i)(https?://[^\s?#]+)[?#][^\s（）'"]*""")
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://)[^/\s@]+@")
+
+
+def safe_log_detail(message: str) -> str:
+    text = _URL_QUERY_RE.sub(r"\1", message)
+    text = _URL_USERINFO_RE.sub(r"\1", text)
+    text = _CREDENTIAL_RE.sub("[凭据已隐藏]", text)
+    return " ".join(text.splitlines())
 
 
 @cache
@@ -44,11 +62,17 @@ def git_commit_id() -> str | None:
     return commit_id
 
 
+def _gzip_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}.gz")
+
+
 def _new_log_path(path: Path, started_at: datetime) -> Path:
     timestamp = started_at.strftime("%Y%m%d-%H%M%S")
     candidate = path.parent / f"{path.stem}-{timestamp}{path.suffix}"
     collision_index = 2
-    while candidate.exists():
+    while candidate.exists(follow_symlinks=False) or _gzip_path(candidate).exists(
+        follow_symlinks=False
+    ):
         candidate = path.parent / (
             f"{path.stem}-{timestamp}-{collision_index}{path.suffix}"
         )
@@ -60,9 +84,9 @@ def _timing_log_candidates(path: Path) -> list[Path]:
     candidates = [
         candidate
         for candidate in path.parent.glob(f"{path.stem}-*{path.suffix}")
-        if candidate.is_file()
+        if candidate.is_file(follow_symlinks=False)
     ]
-    if path.is_file():
+    if path.is_file(follow_symlinks=False):
         candidates.append(path)
     return candidates
 
@@ -109,11 +133,53 @@ def _validate_retention_days(retention_days: int) -> None:
         raise ValueError("日志保留天数必须是大于0的整数。")
 
 
-def _prune_timing_logs(path: Path, retention_days: int) -> None:
+def _compress_timing_log(path: Path) -> None:
+    archive = _gzip_path(path)
+    original = path.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise OSError("源日志不是普通文件")
+    temp = temporary_sibling_path(archive)
+    try:
+        with path.open("rb") as source:
+            if not os.path.samestat(original, os.fstat(source.fileno())):
+                raise OSError("源日志已更换")
+            with temp.open("wb") as raw:
+                with gzip.GzipFile(
+                    filename=path.name, mode="wb", fileobj=raw, mtime=0
+                ) as compressed:
+                    shutil.copyfileobj(source, compressed)
+                raw.flush()
+                os.fsync(raw.fileno())
+
+            source.seek(0)
+            with gzip.open(temp, "rb") as restored:
+                while chunk := source.read(64 * 1024):
+                    if restored.read(len(chunk)) != chunk:
+                        raise OSError("压缩日志内容校验失败")
+                if restored.read(1):
+                    raise OSError("压缩日志长度校验失败")
+
+        current = path.lstat()
+        if (
+            not os.path.samestat(original, current)
+            or current.st_size != original.st_size
+            or current.st_mtime_ns != original.st_mtime_ns
+        ):
+            raise OSError("压缩期间源日志已变更")
+        # 在同一目录原子发布，已有归档（含符号链接）不得被覆盖。
+        archive.hardlink_to(temp)
+        path.unlink()
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def compress_expired_timing_logs(path: Path, retention_days: int) -> int:
+    """按本地自然日压缩已过期的计时日志，返回完成轮转的文件数。"""
     _validate_retention_days(retention_days)
     cutoff_date = datetime.now().astimezone().date() - timedelta(
         days=retention_days - 1
     )
+    compressed_count = 0
     for candidate in _timing_log_candidates(path):
         if candidate == path:
             log_date = _file_local_date(candidate)
@@ -124,9 +190,17 @@ def _prune_timing_logs(path: Path, retention_days: int) -> None:
         if log_date is None or log_date >= cutoff_date:
             continue
         try:
-            candidate.unlink()
-        except OSError:
-            continue
+            _compress_timing_log(candidate)
+        except (OSError, EOFError, zlib.error) as error:
+            from nga_tools.console import WarningCategory, report_warning
+
+            report_warning(
+                WarningCategory.PROCESSING_STATE,
+                f"历史计时日志压缩未完成，保留原日志 {candidate}，原因 {error}",
+            )
+        else:
+            compressed_count += 1
+    return compressed_count
 
 
 @dataclass(frozen=True)
@@ -254,6 +328,10 @@ class TimingLog:
         self._log_file.write(f"{self._indent()}标签：{label_name}，值：{value}\n")
         self._log_file.flush()
 
+    def record_warning(self, category: str, detail: str) -> None:
+        self._log_file.write(f"{self._indent()}警告：{category}，详情：{detail}\n")
+        self._log_file.flush()
+
     def finish(self, status: str) -> TimingSnapshot:
         if self._finished:
             if self._snapshot is None:
@@ -324,7 +402,9 @@ def use_timing_log(
             token = _CURRENT_TIMING_LOG.set(timing_log)
             try:
                 yield timing_log
-            except BaseException:
+            except BaseException as error:
+                detail = safe_log_detail(str(error))
+                timing_log.record_warning("任务失败", f"{type(error).__name__}，{detail}")
                 snapshot = timing_log.finish("失败")
                 if on_finish is not None:
                     on_finish(snapshot)
@@ -336,7 +416,7 @@ def use_timing_log(
             finally:
                 _CURRENT_TIMING_LOG.reset(token)
     finally:
-        _prune_timing_logs(base_log_path, retention_days)
+        compress_expired_timing_logs(base_log_path, retention_days)
 
 
 @contextmanager
@@ -386,6 +466,12 @@ def record_timing_label(label_name: str, value: str) -> None:
     if timing_log is None:
         return
     timing_log.record_label(label_name, value)
+
+
+def record_timing_warning(category: str, detail: str) -> None:
+    timing_log = _CURRENT_TIMING_LOG.get()
+    if timing_log is not None:
+        timing_log.record_warning(category, detail)
 
 
 def _nearest_rank(values: list[float], percentile: float) -> float:
@@ -520,7 +606,7 @@ def write_batch_timing_summary(
     task_name: str,
     started_at: datetime,
     wall_seconds: float,
-    total_threads: int,
+    total_threads: int | None,
     snapshots: Iterable[TimingSnapshot],
     thread_failure_categories: Counter[str],
     retention_days: int = DEFAULT_TIMING_LOG_RETENTION_DAYS,
@@ -533,18 +619,29 @@ def write_batch_timing_summary(
     peak_unstarted_configs: int | None = None,
     unstarted_config_seconds: float | None = None,
     max_config_start_wait_seconds: float | None = None,
+    command_failure: tuple[str, BaseException] | None = None,
+    no_jobs_reason: str | None = None,
 ) -> Path:
     snapshot_list = list(snapshots)
     image_failure_categories: Counter[str] = Counter()
+    audio_failure_categories: Counter[str] = Counter()
+    failed_sections: Counter[str] = Counter()
+    missing_floor_fetch_failures = 0
     processing_reuse_results: Counter[str] = Counter()
     image_reference_modes: Counter[str] = Counter()
     sqlite_max_wait_microseconds = 0
     sqlite_peak_concurrency = 0
     for snapshot in snapshot_list:
+        failed_sections.update(
+            section.name for section in snapshot.sections if section.status == "失败"
+        )
         for metric_name, value in snapshot.metrics:
-            prefix = "图片下载失败/"
-            if metric_name.startswith(prefix):
-                image_failure_categories[metric_name.removeprefix(prefix)] += value
+            if metric_name.startswith("图片下载失败/"):
+                category = metric_name.removeprefix("图片下载失败/")
+                image_failure_categories[category] += value
+            elif metric_name.startswith("音频下载失败/"):
+                category = metric_name.removeprefix("音频下载失败/")
+                audio_failure_categories[category] += value
             if metric_name == "SQLite最大排队微秒":
                 sqlite_max_wait_microseconds = max(
                     sqlite_max_wait_microseconds,
@@ -553,6 +650,11 @@ def write_batch_timing_summary(
             elif metric_name == "SQLite峰值并发":
                 sqlite_peak_concurrency = max(sqlite_peak_concurrency, value)
         for label_name, value in snapshot.labels:
+            if label_name == "缺失楼修补路径" and value in {
+                "incremental_fetch_failed",
+                "full_fetch_failed",
+            }:
+                missing_floor_fetch_failures += 1
             if label_name in {"处理状态复用结果", "增量快路径结果"}:
                 processing_reuse_results[value] += 1
             if label_name == "图片引用处理模式":
@@ -565,23 +667,40 @@ def write_batch_timing_summary(
     )
     failed_threads = sum(thread_failure_categories.values())
     expected_failed_threads = sum(expected_failure_categories.values())
-    successful_threads = total_threads - failed_threads - expected_failed_threads
     image_failure_count = sum(image_failure_categories.values())
-    if failed_threads:
+    audio_failure_count = sum(audio_failure_categories.values())
+    if command_failure is not None or failed_threads:
         status = "失败"
-    elif expected_failed_threads:
-        status = "完成（含状态异常）"
-    elif image_failure_count:
-        status = "完成（含预期图片下载失败，等待后续重试）"
+    elif no_jobs_reason is not None:
+        status = "完成（无任务）"
     else:
-        status = "完成"
+        notes: list[str] = []
+        if expected_failed_threads:
+            notes.append("状态异常")
+        elif failed_sections:
+            notes.append("阶段异常")
+        if missing_floor_fetch_failures:
+            notes.append("补楼抓取失败")
+        if image_failure_count or audio_failure_count:
+            media = "、".join(
+                name
+                for name, count in (
+                    ("图片", image_failure_count),
+                    ("音频", audio_failure_count),
+                )
+                if count
+            )
+            notes.append(f"预期{media}下载失败，等待后续重试")
+        status = f"完成（含{'，'.join(notes)}）" if notes else "完成"
 
-    thread_summary = (
-        f"帖子：总数{total_threads}，成功{successful_threads}，"
-        f"状态异常{expected_failed_threads}，失败{failed_threads}"
-        if expected_failed_threads
-        else f"帖子：总数{total_threads}，成功{successful_threads}，失败{failed_threads}"
-    )
+    if total_threads is None:
+        thread_summary = "帖子：批次中断，未完成统计"
+    else:
+        successful_threads = total_threads - failed_threads - expected_failed_threads
+        thread_summary = f"帖子：总数{total_threads}，成功{successful_threads}"
+        if expected_failed_threads:
+            thread_summary += f"，状态异常{expected_failed_threads}"
+        thread_summary += f"，失败{failed_threads}"
     lines = [
         f"开始时间：{_format_timestamp(started_at)}",
         f"任务：{task_name}",
@@ -594,10 +713,16 @@ def write_batch_timing_summary(
             f"墙钟时间：{_format_duration(wall_seconds)}",
             thread_summary,
             f"状态：{status}",
-            "",
-            "处理状态复用：",
         ]
     )
+    if command_failure is not None:
+        stage, error = command_failure
+        lines.append(f"失败阶段：{stage}")
+        detail = safe_log_detail(str(error))
+        lines.append(f"命令异常：{type(error).__name__}，详情：{detail}")
+    elif no_jobs_reason is not None:
+        lines.append(f"无任务原因：{no_jobs_reason}")
+    lines.extend(["", "处理状态复用："])
     if processing_reuse_results:
         hit_count = processing_reuse_results.get("hit", 0)
         not_applicable_count = processing_reuse_results.get("not_applicable", 0)
@@ -735,25 +860,26 @@ def write_batch_timing_summary(
         lines.append("无线程快照")
 
     lines.extend(["", "失败分类："])
-    if image_failure_categories:
-        lines.append(f"预期图片下载失败：{image_failure_count}")
-        for category, count in sorted(image_failure_categories.items()):
+    for name, categories in (
+        ("预期图片下载失败", image_failure_categories),
+        ("预期音频下载失败", audio_failure_categories),
+        ("线程异常", thread_failure_categories),
+    ):
+        lines.append(f"{name}：{categories.total()}")
+        for category, count in sorted(categories.items()):
             lines.append(f"- {category}: {count}")
-    else:
-        lines.append("预期图片下载失败：0")
-    if thread_failure_categories:
-        lines.append(f"线程异常：{failed_threads}")
-        for category, count in sorted(thread_failure_categories.items()):
-            lines.append(f"- {category}: {count}")
-    else:
-        lines.append("线程异常：0")
     if expected_failure_categories:
         lines.append(f"状态异常：{expected_failed_threads}")
         for category, count in sorted(expected_failure_categories.items()):
             lines.append(f"- {category}: {count}")
+    lines.append(f"补楼抓取失败：{missing_floor_fetch_failures}")
+    if failed_sections:
+        lines.append("阶段异常次数（含嵌套与回退）：")
+        for name, count in sorted(failed_sections.items()):
+            lines.append(f"- {name}: {count}")
 
     _validate_retention_days(retention_days)
     started_log_path = _new_log_path(path, started_at)
     write_text_atomically(started_log_path, "\n".join(lines) + "\n")
-    _prune_timing_logs(path, retention_days)
+    compress_expired_timing_logs(path, retention_days)
     return started_log_path

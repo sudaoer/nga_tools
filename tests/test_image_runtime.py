@@ -43,6 +43,7 @@ from nga_tools.core.image_download_runtime import (
 )
 from nga_tools.core.download_types import (
     DownloadFileResult,
+    DownloadProgressCallback,
     DownloadResourceKind,
     DownloadTask,
 )
@@ -176,6 +177,50 @@ class _FallbackSession:
 
 
 class ImageDownloadRuntimeTest:
+    def test_successful_http_response_records_type_without_payload(
+        self, tmp_path: Path
+    ) -> None:
+        class HtmlSession:
+            def get(self, url: str, **_kwargs: object) -> _FakeResponse:
+                response = _FakeResponse(b"<p>private body</p>", url=url)
+                response.headers["Content-Type"] = "text/html; charset=utf-8"
+                return response
+
+        task = _download_task("html", tmp_path)
+        runtime = DownloadRuntime(1)
+        try:
+            result = asyncio.run(runtime._download_attempt(HtmlSession(), task, ()))
+        finally:
+            runtime.close()
+
+        assert not isinstance(result, _AttemptFailure)
+        assert result["success"]
+        assert result["http_status"] == 200
+        assert result["content_type"] == "text/html"
+        assert "private body" not in repr(result)
+
+    def test_temp_file_write_failure_preserves_storage_error(
+        self, tmp_path: Path
+    ) -> None:
+        task = _download_task("write-error", tmp_path)
+        task["url"] = _image_url("write-error")
+        session = _FallbackSession()
+        runtime = DownloadRuntime(1)
+        try:
+            with patch(
+                "nga_tools.core.image_download_runtime.replace_temp_file",
+                side_effect=OSError("磁盘空间不足"),
+            ):
+                result = asyncio.run(runtime._download_attempt(session, task, ()))
+        finally:
+            runtime.close()
+
+        assert not isinstance(result, _AttemptFailure)
+        assert result["failure_kind"] == "image_store"
+        assert "磁盘空间不足" in result["error"]
+        assert len(session.calls) == 1
+        assert not list(tmp_path.iterdir())
+
     def test_connection_disconnect_is_retryable_connection_failure(
         self,
         tmp_path: Path,
@@ -1256,6 +1301,46 @@ class ImageStoreMetricsTest:
 
 
 class ImageStoreRuntimeTest:
+    def test_image_content_and_placement_failures_are_distinct(self) -> None:
+        def fake_download(
+            download_tasks: list[DownloadTask],
+            on_progress: DownloadProgressCallback,
+        ) -> None:
+            for index, task in enumerate(download_tasks, start=1):
+                path = Path(task["save_path"])
+                result = _success_result(task)
+                if index == 1:
+                    path.write_bytes(b"<p>private body</p>")
+                    result["http_status"] = 200
+                    result["content_type"] = "text/html"
+                else:
+                    Image.new("RGB", (2, 2)).save(path, format="PNG")
+                on_progress(index, len(download_tasks), result)
+
+        with (
+            patch(
+                "nga_tools.backup.image_store.downloads.download_files_streaming",
+                side_effect=fake_download,
+            ),
+            patch(
+                "nga_tools.backup.image_store.replace_file_atomically",
+                side_effect=OSError("文件写入失败"),
+            ),
+            image_store.use_image_download_coordination(),
+        ):
+            result = image_store.download_image_tasks_compact(
+                [{"url": _image_url("bad-data")}, {"url": _image_url("bad-write")}]
+            )
+
+        invalid, unwritable = result["failed"]
+        assert invalid["failure_kind"] == "image_validation"
+        assert invalid["http_status"] == 200
+        assert "Content-Type=text/html" in invalid["error"]
+        assert "private body" not in repr(invalid)
+        assert "cannot identify image file" in invalid["error"]
+        assert unwritable["failure_kind"] == "image_store"
+        assert "文件写入失败" in unwritable["error"]
+
     def test_runtime_bounds_workers_and_queue(self) -> None:
         active = 0
         peak = 0
@@ -1558,7 +1643,8 @@ class ImageMappingBatchTest:
         assert failed_summary["succeeded"] == []
         assert len(failed_summary["failed"]) == len(tasks)
         assert all(
-            result["failure_kind"] == "image_store"
+            result["failure_kind"] == "image_index"
+            and "forced batch failure" in result["error"]
             for result in failed_summary["failed"]
         )
         assert failed_metrics is not None

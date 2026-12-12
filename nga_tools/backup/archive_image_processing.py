@@ -182,14 +182,38 @@ def image_state_is_current(
     )
 
 
+def retry_archived_images(
+    tid: int,
+    aid: int | None,
+    archive_store: ThreadArchiveStore,
+    snapshot: BackupProcessingSnapshot,
+) -> bool:
+    if snapshot.image_state is None:
+        raise RuntimeError("图片引用状态复用缺少图片状态。")
+    with time_section("未完成图片重试"):
+        result = download_images_with_retry_policy(
+            tid,
+            aid,
+            [{"url": retry.url} for retry in snapshot.pending_image_retries],
+            snapshot.pending_image_retries,
+            force=False,
+        )
+    if result.pending_image_retries == snapshot.pending_image_retries:
+        return True
+    return archive_store.state.replace_pending_images_for_image_state(
+        snapshot.image_state,
+        result.pending_image_retries,
+    )
+
+
 def rebuild_image_reference_state(
     tid: int,
     aid: Optional[int],
     archive_store: ThreadArchiveStore,
     *,
+    snapshot: BackupProcessingSnapshot,
     post_overlays_hash: str,
     post_version_selections_hash: str,
-    pending_image_retries: tuple[PendingMediaRetry, ...],
 ) -> bool:
     with time_section("图片引用集合重建"):
         records = archive_store.posts.read_effective_post_records()
@@ -210,7 +234,7 @@ def rebuild_image_reference_state(
             archive_store,
             floor_labels,
             records,
-            pending_image_retries,
+            snapshot.pending_image_retries,
             force_image_retries=False,
         )
     fingerprints_after = (
@@ -222,14 +246,10 @@ def rebuild_image_reference_state(
         post_version_selections_hash,
     ):
         return False
-    snapshot = archive_store.state.read_backup_processing_snapshot()
-    state = ImageReferenceState(
-        format_version=IMAGE_REFERENCE_STATE_VERSION,
-        processed_archive_revision=snapshot.change_state.archive_revision,
-        post_overlays_fingerprint=post_overlays_hash,
-        post_version_selections_fingerprint=post_version_selections_hash,
-        image_reference_extractor_version=IMAGE_REFERENCE_EXTRACTOR_VERSION,
-        completed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    state = _new_image_reference_state(
+        snapshot,
+        post_overlays_hash=post_overlays_hash,
+        post_version_selections_hash=post_version_selections_hash,
     )
     return archive_store.state.commit_image_reference_state(
         state,

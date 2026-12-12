@@ -3,8 +3,11 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Literal, Optional, TypedDict, cast
 from urllib.parse import quote
@@ -32,6 +35,7 @@ from nga_tools.backup.post_overlay import (
 )
 from nga_tools.bbcode_render import ImageSrcResolver, render_web_bbcode
 from nga_tools.core.nga_audio import extract_nga_audio_urls, normalize_nga_audio_url
+from nga_tools.core.sqlite import SQLITE_MAX_VARIABLES
 from nga_tools.html_sanitize import sanitize_post_html
 from nga_tools.web.thread_data import (
     PostDate,
@@ -420,22 +424,28 @@ def _empty_post_slot(
 
 
 
-def _post_row_matches(
-    row: ArchivePostVersionRow,
+def _search_post_rows(
+    archive_store: ThreadArchiveStore,
     query: str,
-    lou_from: Optional[int],
-    lou_to: Optional[int],
-    overlays: dict[int, PostOverlay],
-) -> bool:
-    content = overlays[row.lou]["bbcode"] if row.lou in overlays else row.content
-    if query and query not in content:
-        return False
-    if lou_from is not None and row.lou < lou_from:
-        return False
-    if lou_to is not None and row.lou > lou_to:
-        return False
-    return True
-
+    lous: list[int] | None,
+) -> tuple[list[ArchivePostVersionRow], dict[int, PostOverlay]]:
+    batches: Iterable[set[int] | None] = (
+        (None,)
+        if lous is None
+        else (set(chunk) for chunk in batched(lous, SQLITE_MAX_VARIABLES))
+    )
+    matches: list[ArchivePostVersionRow] = []
+    overlays: dict[int, PostOverlay] = {}
+    for batch in batches:
+        batch_overlays = archive_store.overlays.read_post_overlays(batch)
+        for row in archive_store.posts.read_effective_post_rows(batch):
+            overlay = batch_overlays.get(row.lou)
+            content = overlay["bbcode"] if overlay is not None else row.content
+            if query in content:
+                matches.append(row)
+                if overlay is not None:
+                    overlays[row.lou] = overlay
+    return matches, overlays
 
 
 def read_posts(
@@ -459,51 +469,55 @@ def read_posts(
     if not db_path.is_file():
         raise ThreadUnavailableError("缺少archive.sqlite3。")
     archive_store = ThreadArchiveStore(thread_folder)
-    overlays = archive_store.overlays.read_post_overlays()
 
     page_size = ORIGINAL_POSTS_PER_PAGE
     stripped_query = query.strip()
-    has_filter = bool(stripped_query) or lou_from is not None or lou_to is not None
-    slot_end_lou = 0
-    if has_filter:
-        effective_rows = archive_store.posts.read_effective_post_rows()
-        post_count = len(effective_rows)
-        max_lou = max((row.lou for row in effective_rows), default=None)
-        matching_rows = [
-            row
-            for row in effective_rows
-            if _post_row_matches(row, stripped_query, lou_from, lou_to, overlays)
-        ]
-        matching_post_count = len(matching_rows)
-        total = matching_post_count
-        total_pages = max(1, math.ceil(total / page_size))
-        resolved_page = min(page, total_pages)
-        result_offset = (resolved_page - 1) * page_size
-        rows = matching_rows[result_offset : result_offset + page_size]
-        page_start_lou = rows[0].lou if rows else 0
-        page_end_lou = rows[-1].lou if rows else 0
+    matching_lous: list[int] | None = None
+    if lou_from is not None or lou_to is not None:
+        lous = archive_store.posts.read_effective_post_lous()
+        post_count = len(lous)
+        max_lou = lous[-1] if lous else None
+        start = bisect_left(lous, lou_from) if lou_from is not None else 0
+        end = bisect_right(lous, lou_to) if lou_to is not None else post_count
+        matching_lous = lous[start:end]
     else:
         stats = archive_store.posts.read_effective_post_stats()
         post_count = stats.post_count
         max_lou = stats.max_lou
-        total = max_lou + 1 if max_lou is not None and max_lou >= 0 else 0
-        total_pages = max(1, math.ceil(total / page_size))
-        resolved_page = min(page, total_pages)
-        page_start_lou = (resolved_page - 1) * page_size
-        page_end_lou = page_start_lou + page_size - 1
-        slot_end_lou = (
-            min(page_end_lou, max_lou)
-            if max_lou is not None and max_lou >= page_start_lou
-            else page_start_lou - 1
-        )
-        page_lous: set[int] = (
-            set(range(page_start_lou, slot_end_lou + 1))
-            if slot_end_lou >= page_start_lou
-            else set[int]()
-        )
-        rows = archive_store.posts.read_effective_post_rows(page_lous)
+
+    matches: list[ArchivePostVersionRow] | None = None
+    overlays: dict[int, PostOverlay] = {}
+    if stripped_query:
+        matches, overlays = _search_post_rows(archive_store, stripped_query, matching_lous)
+        matching_post_count = len(matches)
+    elif matching_lous is not None:
+        matching_post_count = len(matching_lous)
+    else:
         matching_post_count = post_count
-        result_offset = page_start_lou
+
+    has_filter = matches is not None or matching_lous is not None
+    total = matching_post_count if has_filter else (max_lou + 1 if max_lou is not None else 0)
+    total_pages = max(1, math.ceil(total / page_size))
+    resolved_page = min(page, total_pages)
+    result_offset = (resolved_page - 1) * page_size
+    page_slice = slice(result_offset, result_offset + page_size)
+    slot_end_lou = min(result_offset + page_size, total) - 1
+    if matches is not None:
+        rows = matches[page_slice]
+    else:
+        page_lous = (
+            set(matching_lous[page_slice])
+            if matching_lous is not None
+            else set(range(result_offset, slot_end_lou + 1))
+        )
+        overlays = archive_store.overlays.read_post_overlays(page_lous)
+        rows = archive_store.posts.read_effective_post_rows(page_lous)
+
+    if has_filter:
+        page_start_lou = rows[0].lou if rows else 0
+        page_end_lou = rows[-1].lou if rows else 0
+    else:
+        page_start_lou = result_offset
         page_end_lou = max(page_start_lou, slot_end_lou)
 
     image_urls: set[str] = set()
@@ -558,7 +572,7 @@ def read_posts(
         "slots": slots,
         "items": items,
         "total": total,
-        "offset": result_offset if has_filter else page_start_lou,
+        "offset": result_offset,
         "limit": page_size,
         "page": resolved_page,
         "pageSize": page_size,

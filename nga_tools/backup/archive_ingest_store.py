@@ -559,6 +559,7 @@ class ArchiveIngestRepository(ArchiveRepository):
         recovered_posts_by_author_lou: dict[int, RecoveredMissingPost],
         *,
         observed_at: str | None = None,
+        transaction: sqlite3.Connection | None = None,
     ) -> RecoveredPostsUpsertResult:
         if not recovered_posts_by_author_lou:
             return RecoveredPostsUpsertResult(
@@ -571,55 +572,54 @@ class ArchiveIngestRepository(ArchiveRepository):
         inserted_count = 0
         affected_lous = set(recovered_posts_by_author_lou)
         changed_lous: set[int] = set()
-        with self._write_connection() as connection:
-            with connection:
-                inputs_before = self._read_effective_processing_inputs(
-                    connection,
-                    affected_lous,
-                )
-                for author_lou, recovered in sorted(
-                    recovered_posts_by_author_lou.items()
-                ):
-                    raw_post = dict(recovered["raw_post"])
-                    raw_post["lou"] = author_lou
-                    raw_post["pid"] = recovered["original_pid"]
-                    raw_post["content"] = recovered["content"]
-                    metadata = metadata_from_raw_post(raw_post)
-                    if metadata["author_uid"] != -1:
-                        raise ValueError(
-                            f"恢复第{author_lou}楼时原帖不是匿名帖子。"
-                        )
+        with self._write_transaction(transaction) as connection:
+            inputs_before = self._read_effective_processing_inputs(
+                connection,
+                affected_lous,
+            )
+            for author_lou, recovered in sorted(
+                recovered_posts_by_author_lou.items()
+            ):
+                raw_post = dict(recovered["raw_post"])
+                raw_post["lou"] = author_lou
+                raw_post["pid"] = recovered["original_pid"]
+                raw_post["content"] = recovered["content"]
+                metadata = metadata_from_raw_post(raw_post)
+                if metadata["author_uid"] != -1:
+                    raise ValueError(
+                        f"恢复第{author_lou}楼时原帖不是匿名帖子。"
+                    )
 
-                    post = post_data_from_raw(
-                        raw_post,
-                        source=f"恢复的匿名原帖第{recovered['original_lou']}楼",
-                    )
-                    inserted = self._upsert_post_version(
-                        connection,
-                        post,
-                        observed_at,
-                        count_observation=False,
-                    )
-                    self._upsert_post_latest_metadata(
-                        connection,
-                        raw_post,
-                        post,
-                        observed_at,
-                        count_observation=False,
-                    )
-                    if inserted:
-                        inserted_count += 1
-                inputs_after = self._read_effective_processing_inputs(
-                    connection,
-                    affected_lous,
+                post = post_data_from_raw(
+                    raw_post,
+                    source=f"恢复的匿名原帖第{recovered['original_lou']}楼",
                 )
-                changed_lous = {
-                    lou
-                    for lou in affected_lous
-                    if inputs_before.get(lou) != inputs_after.get(lou)
-                }
-                if changed_lous:
-                    self._increment_archive_revision(connection)
+                inserted = self._upsert_post_version(
+                    connection,
+                    post,
+                    observed_at,
+                    count_observation=False,
+                )
+                self._upsert_post_latest_metadata(
+                    connection,
+                    raw_post,
+                    post,
+                    observed_at,
+                    count_observation=False,
+                )
+                if inserted:
+                    inserted_count += 1
+            inputs_after = self._read_effective_processing_inputs(
+                connection,
+                affected_lous,
+            )
+            changed_lous = {
+                lou
+                for lou in affected_lous
+                if inputs_before.get(lou) != inputs_after.get(lou)
+            }
+            if changed_lous:
+                self._increment_archive_revision(connection)
         return RecoveredPostsUpsertResult(
             inserted_count,
             frozenset(changed_lous),

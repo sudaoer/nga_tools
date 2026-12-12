@@ -12,6 +12,7 @@ from nga_tools.core.hashing import hash_text
 from nga_tools.core.output_lock import use_output_root_lock
 from nga_tools.web import thread_data as web_thread_data
 from nga_tools.web.server import create_app
+from nga_tools.web.server_state import ThreadSummaryCache
 from tests.web_viewer_support import (
     _post,
     _write_archive,
@@ -133,6 +134,116 @@ class WebServerTest:
         payload = response.json()
         assert payload["items"][0]["statsLoaded"] is False
         assert payload["items"][0]["postCount"] is None
+
+    def test_thread_stats_cache_reuses_only_unchanged_archives(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+    ) -> None:
+        output_dir = tmp_path / "output"
+        first, second = output_dir / "101_201", output_dir / "102_all"
+        _write_archive(first, [_post(1, "第一版")])
+        _write_archive(second, [_post(2, "第二帖")])
+        calls: list[str] = []
+        original = web_thread_data.open_readonly_connection
+
+        def open_counted(path: Path):
+            calls.append(path.parent.name)
+            return original(path)
+
+        monkeypatch.setattr(web_thread_data, "open_readonly_connection", open_counted)
+        cache = ThreadSummaryCache()
+        summaries = cache.read(output_dir, {}, refresh=False)
+        assert calls == ["101_201", "102_all"]
+        summaries[0]["postCount"] = 99
+        calls.clear()
+        (output_dir / "batch.log").touch()
+        (first / "timing.log").touch()
+        (second / "warnings.log").touch()
+        updated = cache.read(
+            output_dir,
+            {(101, "201"): {"thread_name": "新标题", "tid": 101}},
+            refresh=False,
+        )
+        by_name = {item["dirName"]: item for item in updated}
+        assert calls == []
+        assert by_name["101_201"]["threadName"] == "新标题"
+        assert by_name["102_all"]["hasWarnings"] is True
+        assert all(item["postCount"] == 1 for item in updated)
+
+        _write_archive(first, [_post(1, "第二版"), _post(2, "新楼层")])
+        versions = cache.read_post_version_threads(
+            output_dir, {}, detail="full", refresh=False
+        )
+        assert calls == ["101_201"]
+        assert {item["dirName"]: item["multiVersionFloorCount"] for item in versions} == {
+            "101_201": 1, "102_all": 0,
+        }
+        calls.clear()
+        light = cache.read_post_version_threads(
+            output_dir, {}, detail="light", refresh=False
+        )
+        assert calls == []
+        assert all(not item["statsLoaded"] for item in light)
+        second.rename(output_dir / "103_all")
+        result = cache.read(output_dir, {}, refresh=False)
+        assert calls == ["103_all"]
+        assert {item["dirName"]: item["postCount"] for item in result} == {
+            "101_201": 2, "103_all": 1,
+        }
+        calls.clear()
+        cache.read(output_dir, {}, refresh=True)
+        assert calls == ["101_201", "103_all"]
+
+    def test_thread_stats_cache_detects_wal_commit(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        output_dir = tmp_path / "output"
+        thread_dir = output_dir / "101_201"
+        _write_archive(thread_dir, [_post(1, "原始")])
+        db = thread_dir / "archive.sqlite3"
+        cache = ThreadSummaryCache()
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            before = cache.read(output_dir, {}, refresh=False)
+            mtime = db.stat().st_mtime_ns
+            writer.execute("UPDATE post_latest_metadata SET postdate_json = '1800000000'")
+            writer.commit()
+            assert db.stat().st_mtime_ns == mtime
+            after = cache.read(output_dir, {}, refresh=False)
+        assert before[0]["authorUpdatedAt"] == 1783490001
+        assert after[0]["authorUpdatedAt"] == 1800000000
+
+    def test_version_counts_retry_failed_reads_and_reuse_successes(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+    ) -> None:
+        output_dir = tmp_path / "output"
+        thread_dir = output_dir / "101_201"
+        _write_archive(thread_dir, [_post(1, "初版")])
+        _write_archive(thread_dir, [_post(1, "修订")])
+        calls = 0
+        original = web_thread_data.open_readonly_connection
+
+        def open_after_retry(path: Path):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise sqlite3.OperationalError("读取失败")
+            return original(path)
+
+        monkeypatch.setattr(web_thread_data, "open_readonly_connection", open_after_retry)
+        cache = ThreadSummaryCache()
+        counts = [
+            cache.read_post_version_threads(output_dir, {}, detail="light", refresh=False)[0][
+                "multiVersionFloorCount"
+            ]
+            for _ in range(3)
+        ]
+        assert counts == [0, 1, 1]
+        assert calls == 2
 
     def test_static_app_reports_missing_build_as_json_error(
         self,

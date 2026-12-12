@@ -87,16 +87,16 @@ const readerPaneRef = ref<HTMLElement | null>(null)
 let threadListRequestId = 0
 let threadStatsRequestId = 0
 let postRequestId = 0
-const overlayEditor = reactive({
-  lou: null as number | null,
-  floorLabel: '',
-  bbcode: '',
-  previewHtml: null as string | null,
-  error: null as string | null,
-  loading: false,
-  previewing: false,
-  saving: false,
-})
+const overlayEditor = ref<{
+  lou: number
+  floorLabel: string
+  bbcode: string
+  previewHtml: string | null
+  error: string | null
+  loading: boolean
+  previewing: boolean
+  saving: boolean
+} | null>(null)
 
 const listFilter = reactive({
   q: '',
@@ -292,116 +292,113 @@ function slotUserLabel(post: PostItem): string {
 }
 
 function closeOverlayEditor(): void {
-  overlayEditor.lou = null
-  overlayEditor.floorLabel = ''
-  overlayEditor.bbcode = ''
-  overlayEditor.previewHtml = null
-  overlayEditor.error = null
-  overlayEditor.loading = false
-  overlayEditor.previewing = false
-  overlayEditor.saving = false
+  overlayEditor.value = null
 }
 
 async function openOverlayEditor(post: PostItem): Promise<void> {
   if (!selectedThread.value || post.pid === null) {
     return
   }
-  overlayEditor.lou = post.lou
-  overlayEditor.floorLabel = post.floorLabel
-  overlayEditor.bbcode = ''
-  overlayEditor.previewHtml = null
-  overlayEditor.error = null
-  overlayEditor.loading = true
+  overlayEditor.value = {
+    lou: post.lou,
+    floorLabel: post.floorLabel,
+    bbcode: '',
+    previewHtml: null,
+    error: null,
+    loading: true,
+    previewing: false,
+    saving: false,
+  }
+  const editor = overlayEditor.value
   try {
     const detail = await fetchPostOverlay(
       selectedThread.value.tid,
       selectedThread.value.aidKey,
       post.lou,
     )
-    overlayEditor.floorLabel = detail.floorLabel
-    overlayEditor.bbcode = detail.bbcode
-    overlayEditor.previewHtml = detail.html
+    editor.floorLabel = detail.floorLabel
+    editor.bbcode = detail.bbcode
+    editor.previewHtml = detail.html
   } catch (error) {
-    overlayEditor.error = error instanceof Error ? error.message : String(error)
+    editor.error = error instanceof Error ? error.message : String(error)
   } finally {
-    overlayEditor.loading = false
+    editor.loading = false
   }
 }
 
 async function previewOverlay(): Promise<void> {
-  if (!selectedThread.value || overlayEditor.lou === null) {
+  const editor = overlayEditor.value
+  if (!selectedThread.value || !editor || editor.loading || editor.previewing) {
     return
   }
-  overlayEditor.error = null
-  overlayEditor.previewing = true
+  editor.error = null
+  editor.previewing = true
   try {
     const preview = await previewPostOverlay(
       selectedThread.value.tid,
       selectedThread.value.aidKey,
-      overlayEditor.lou,
-      overlayEditor.bbcode,
+      editor.lou,
+      editor.bbcode,
     )
-    overlayEditor.previewHtml = preview.html
+    editor.previewHtml = preview.html
   } catch (error) {
-    overlayEditor.error = error instanceof Error ? error.message : String(error)
+    editor.error = error instanceof Error ? error.message : String(error)
   } finally {
-    overlayEditor.previewing = false
+    editor.previewing = false
   }
 }
 
 async function saveOverlay(): Promise<void> {
-  if (!selectedThread.value || overlayEditor.lou === null) {
+  const editor = overlayEditor.value
+  if (!selectedThread.value || !editor || editor.loading || editor.saving) {
     return
   }
-  overlayEditor.error = null
-  overlayEditor.saving = true
+  editor.error = null
+  editor.saving = true
+  const requestId = postRequestId
   try {
     const detail = await savePostOverlay(
       selectedThread.value.tid,
       selectedThread.value.aidKey,
-      overlayEditor.lou,
-      overlayEditor.bbcode,
+      editor.lou,
+      editor.bbcode,
     )
-    overlayEditor.previewHtml = detail.html
-    await loadPosts()
+    editor.previewHtml = detail.html
+    if (requestId === postRequestId) {
+      await loadPosts()
+    }
   } catch (error) {
-    overlayEditor.error = error instanceof Error ? error.message : String(error)
+    editor.error = error instanceof Error ? error.message : String(error)
   } finally {
-    overlayEditor.saving = false
+    editor.saving = false
   }
 }
 
 async function clearOverlay(): Promise<void> {
-  if (!selectedThread.value || overlayEditor.lou === null) {
+  const editor = overlayEditor.value
+  if (!selectedThread.value || !editor || editor.loading || editor.saving) {
     return
   }
-  overlayEditor.error = null
-  overlayEditor.saving = true
+  editor.error = null
+  editor.saving = true
+  const requestId = postRequestId
   try {
     await clearPostOverlay(
       selectedThread.value.tid,
       selectedThread.value.aidKey,
-      overlayEditor.lou,
+      editor.lou,
     )
-    closeOverlayEditor()
-    await loadPosts()
+    if (editor === overlayEditor.value) {
+      closeOverlayEditor()
+    }
+    if (requestId === postRequestId) {
+      await loadPosts()
+    }
   } catch (error) {
-    overlayEditor.error = error instanceof Error ? error.message : String(error)
+    editor.error = error instanceof Error ? error.message : String(error)
   } finally {
-    overlayEditor.saving = false
+    editor.saving = false
   }
-}
-
-function pageFromLouInput(value: string): number | null {
-  const trimmedValue = value.trim()
-  if (!trimmedValue) {
-    return null
-  }
-  const lou = Number(trimmedValue)
-  if (!Number.isFinite(lou) || lou < 0) {
-    return null
-  }
-  return Math.floor(lou / 20) + 1
 }
 
 function integerFromParam(value: string | null): number | null {
@@ -489,7 +486,7 @@ function syncUrl(): void {
   if (listFilter.sortDirection !== 'desc') {
     params.set('dir', listFilter.sortDirection)
   }
-  const overlayLou = overlayEditor.lou ?? requestedOverlayLou.value
+  const overlayLou = overlayEditor.value?.lou ?? requestedOverlayLou.value
   if (overlayLou !== null) {
     params.set('overlay_lou', String(overlayLou))
   }
@@ -679,7 +676,7 @@ async function loadPosts(): Promise<void> {
 
 function applyPostFilter(): void {
   closeOverlayEditor()
-  postQuery.page = pageFromLouInput(postQuery.louFrom) || 1
+  postQuery.page = 1
   void loadPosts()
 }
 
@@ -707,7 +704,7 @@ watch(
     listFilter.q,
     listFilter.sortBy,
     listFilter.sortDirection,
-    overlayEditor.lou,
+    overlayEditor.value?.lou,
     requestedOverlayLou.value,
   ],
   syncUrl,
@@ -1038,8 +1035,20 @@ watch(
       <template v-else>
         <form class="post-toolbar" @submit.prevent="applyPostFilter">
           <input v-model="postQuery.q" type="search" placeholder="搜索正文" />
-          <input v-model="postQuery.louFrom" type="number" min="0" placeholder="起始楼" />
-          <input v-model="postQuery.louTo" type="number" min="0" placeholder="结束楼" />
+          <input
+            :value="postQuery.louFrom"
+            type="number"
+            min="0"
+            placeholder="起始楼"
+            @input="postQuery.louFrom = ($event.target as HTMLInputElement).value"
+          />
+          <input
+            :value="postQuery.louTo"
+            type="number"
+            min="0"
+            placeholder="结束楼"
+            @input="postQuery.louTo = ($event.target as HTMLInputElement).value"
+          />
           <button type="submit">筛选</button>
         </form>
 
@@ -1090,7 +1099,7 @@ watch(
           </header>
           <div class="post-content">
             <form
-              v-if="overlayEditor.lou === post.lou"
+              v-if="overlayEditor?.lou === post.lou"
               class="overlay-editor"
               @submit.prevent="saveOverlay"
             >

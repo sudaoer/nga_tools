@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import importlib
+import io
 import threading
 import warnings
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -39,10 +42,22 @@ IMAGE_FORMAT_BY_PILLOW_FORMAT = {
 class ImageFileInspection:
     extension: str | None
     error: str | None
+    read_error: bool = False
 
     @property
     def valid(self) -> bool:
         return self.error is None
+
+
+class _InspectionReader(io.BufferedReader):
+    decoding_jpeg = False
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        data = super().read(size)
+        # Pillow 在允许截断时会用合成的 JPEG 结束标记替代意外 EOF。
+        if self.decoding_jpeg and size != 0 and not data:
+            raise OSError("JPEG 数据已截断")
+        return data
 
 
 def register_pillow_image_openers() -> None:
@@ -124,17 +139,27 @@ def _modern_image_extension_from_header(header: bytes) -> str | None:
     return None
 
 
-def _pillow_image_extension(path: Path) -> str | None:
+@contextmanager
+def _open_pillow_image(path: Path) -> Generator[Image.Image]:
     register_pillow_image_openers()
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=_PIL_AVIF_SUPPORT_WARNING,
+            category=UserWarning,
+        )
+        with (
+            _InspectionReader(io.FileIO(path, "rb")) as source,
+            Image.open(source) as image,
+        ):
+            source.decoding_jpeg = image.format == "JPEG"
+            yield image
+
+
+def _pillow_image_extension(path: Path) -> str | None:
     try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message=_PIL_AVIF_SUPPORT_WARNING,
-                category=UserWarning,
-            )
-            with Image.open(path) as image:
-                image_format = image.format
+        with _open_pillow_image(path) as image:
+            image_format = image.format
     except (OSError, SyntaxError):
         return None
 
@@ -148,11 +173,11 @@ def _pillow_image_extension(path: Path) -> str | None:
 
 def inspect_image_file(path: Path) -> ImageFileInspection:
     if not path.is_file():
-        return ImageFileInspection(extension=None, error="not a file")
+        return ImageFileInspection(extension=None, error="not a file", read_error=True)
 
     header = _read_header(path)
     if header is None:
-        return ImageFileInspection(extension=None, error="cannot read file")
+        return ImageFileInspection(extension=None, error="cannot read file", read_error=True)
 
     modern_extension = _modern_image_extension_from_header(header)
     if modern_extension is not None:
@@ -173,6 +198,7 @@ def inspect_image_file(path: Path) -> ImageFileInspection:
             return ImageFileInspection(
                 extension=modern_extension,
                 error="cannot read file",
+                read_error=True,
             )
         try:
             _decode_codec(imagecodecs, decode_name, data)
@@ -183,25 +209,25 @@ def inspect_image_file(path: Path) -> ImageFileInspection:
             )
         return ImageFileInspection(extension=modern_extension, error=None)
 
-    register_pillow_image_openers()
     image_extension: str | None = None
     try:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message=_PIL_AVIF_SUPPORT_WARNING,
-                category=UserWarning,
-            )
-            with Image.open(path) as image:
-                image_format = image.format
-                if image_format is not None:
-                    image_extension = IMAGE_FORMAT_BY_PILLOW_FORMAT.get(
-                        image_format.upper(),
-                        image_format.lower(),
-                    )
+        with _open_pillow_image(path) as image:
+            image_format = image.format
+            if image_format is not None:
+                image_extension = IMAGE_FORMAT_BY_PILLOW_FORMAT.get(
+                    image_format.upper(),
+                    image_format.lower(),
+                )
+            if image_format == "JPEG":
+                image.load()
+            else:
                 image.verify()
     except (OSError, SyntaxError) as error:
-        return ImageFileInspection(extension=image_extension, error=str(error))
+        return ImageFileInspection(
+            extension=image_extension,
+            error=str(error),
+            read_error=isinstance(error, OSError) and error.errno is not None,
+        )
 
     return ImageFileInspection(extension=image_extension, error=None)
 
@@ -243,13 +269,6 @@ def open_image_for_processing(path: Path) -> Image.Image:
         decoded = _decode_codec(imagecodecs, decode_name, data)
         return Image.fromarray(decoded)
 
-    register_pillow_image_openers()
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message=_PIL_AVIF_SUPPORT_WARNING,
-            category=UserWarning,
-        )
-        with Image.open(path) as image:
-            image.load()
-            return image.copy()
+    with _open_pillow_image(path) as image:
+        image.load()
+        return image.copy()

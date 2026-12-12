@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 import io
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import call, patch
@@ -13,8 +14,10 @@ from rich.console import Console
 from nga_tools.backup import image_index, image_store
 from nga_tools.backup.archive_store import ThreadArchiveStore
 from nga_tools.backup.image_verify import (
+    ImageFileVerifyResult,
     ImageVerifyResult,
     _list_thread_referenced_image_paths,
+    _verify_image_paths,
     _verify_images_in_folder,
     verify_all_downloaded_images,
 )
@@ -239,6 +242,38 @@ class ImageAddHandlerTest:
 
 
 class ImageVerifyAllTest:
+    def test_parallel_validation_reports_results_before_all_paths_are_queued(
+        self, tmp_path: Path
+    ) -> None:
+        total = 3000
+        warnings: list[str] = []
+
+        def paths() -> Iterator[Path]:
+            for i in range(total):
+                if i == total // 2:
+                    assert warnings
+                yield tmp_path / str(i)
+
+        def inspect(path: Path) -> ImageFileVerifyResult:
+            i = int(path.name)
+            return ImageFileVerifyResult(
+                str(path), removed=i % 5 == 0, error="校验失败" if i % 5 == 0 else None
+            )
+
+        with (
+            patch("nga_tools.backup.image_verify._verify_image_path", new=inspect),
+            patch(
+                "nga_tools.backup.image_verify.report_warning",
+                side_effect=lambda _category, message: warnings.append(message),
+            ),
+        ):
+            result = _verify_image_paths(str(tmp_path), paths(), total)
+
+        assert result == ImageVerifyResult(str(tmp_path), total, total // 5)
+        assert len(warnings) == total // 5
+        assert str(tmp_path / "0") in warnings[0]
+        assert str(tmp_path / "2995") in warnings[-1]
+
     def test_verify_all_reports_global_unique_image_directory(self) -> None:
         results = [
             ImageVerifyResult(folder="output/images_unique", total=2, removed=1),

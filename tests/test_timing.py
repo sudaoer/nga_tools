@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gzip
+import os
 import re
 from collections import Counter
 from datetime import datetime, timedelta
@@ -17,6 +19,7 @@ from nga_tools.timing import (
     TimingSectionRecord,
     TimingSnapshot,
     _new_log_path,
+    compress_expired_timing_logs,
     record_timing,
     record_timing_label,
     record_timing_metric,
@@ -190,7 +193,7 @@ class TimingLogTest:
             assert log_path.exists()
             assert all(path.exists() for path in created_paths)
 
-    def test_timing_log_prunes_by_calendar_date(self) -> None:
+    def test_timing_log_compresses_by_calendar_date(self) -> None:
         with TemporaryDirectory() as temp_dir_name:
             log_path = Path(temp_dir_name) / "timing.log"
             today = datetime.now().astimezone()
@@ -214,10 +217,110 @@ class TimingLogTest:
                 pass
 
             assert recent_path.exists()
-            assert not stale_path.exists()
-            assert not legacy_path.exists()
+            for expired in (stale_path, legacy_path):
+                assert not expired.exists()
+                archive = expired.with_suffix(".log.gz")
+                assert gzip.decompress(archive.read_bytes()) == "历史日志\n".encode()
             assert unrelated_path.exists()
             assert log_path.exists()
+
+    def test_batch_rotation_verifies_legacy_and_collision_logs(
+        self, tmp_path: Path,
+    ) -> None:
+        base = tmp_path / "batch_timing.log"
+        old = tmp_path / "batch_timing-20200101-120000-2.log"
+        content = bytes(range(256)) * 600
+        base.write_bytes(content)
+        old.write_bytes(b"\r\n")
+        timestamp = datetime(2020, 1, 1).timestamp()
+        os.utime(base, (timestamp, timestamp))
+        unrelated = tmp_path / "timing-20200101-120000.log"
+        unrelated.touch()
+
+        fresh = write_batch_timing_summary(
+            base,
+            task_name="backup auto",
+            started_at=datetime.now().astimezone(),
+            wall_seconds=1.0,
+            total_threads=0,
+            snapshots=(),
+            thread_failure_categories=Counter(),
+        )
+
+        assert fresh.is_file() and unrelated.is_file()
+        assert not base.exists() and not old.exists()
+        assert gzip.decompress(base.with_suffix(".log.gz").read_bytes()) == content
+        assert gzip.decompress(old.with_suffix(".log.gz").read_bytes()) == b"\r\n"
+        assert compress_expired_timing_logs(base, 7) == 0
+        assert set(tmp_path.iterdir()) == {
+            fresh, unrelated, base.with_suffix(".log.gz"), old.with_suffix(".log.gz"),
+        }
+
+    def test_disabled_timing_log_leaves_expired_logs_untouched(
+        self, tmp_path: Path,
+    ) -> None:
+        old = tmp_path / "timing-20200101-120000.log"
+        old.write_bytes(b"old")
+        with use_timing_log(tmp_path / "timing.log", task_name="backup", enabled=False):
+            pass
+        assert list(tmp_path.iterdir()) == [old]
+        assert old.read_bytes() == b"old"
+
+    def test_rotation_skips_conflicting_archive_and_continues(
+        self, tmp_path: Path,
+    ) -> None:
+        old = tmp_path / "timing-20200101-120000.log"
+        old.write_bytes(b"old")
+        conflict = old.with_suffix(".log.gz")
+        conflict.write_bytes(b"previous")
+        other = tmp_path / "timing-20200101-120001.log"
+        other.write_bytes(b"another")
+        with patch("nga_tools.console.report_warning") as warning:
+            assert compress_expired_timing_logs(tmp_path / "timing.log", 7) == 1
+        warning.assert_called_once()
+        assert old.read_bytes() == b"old"
+        assert conflict.read_bytes() == b"previous"
+        assert gzip.decompress(other.with_suffix(".log.gz").read_bytes()) == b"another"
+        assert not list(tmp_path.glob("*.tmp"))
+
+    @pytest.mark.parametrize(
+        ("target", "error"),
+        [
+            ("os.fsync", OSError("磁盘写入失败")),
+            ("gzip.open", EOFError()),
+            ("shutil.copyfileobj", None),
+        ],
+    )
+    def test_rotation_preserves_source_on_write_or_verification_failure(
+        self, tmp_path: Path, target: str, error: Exception | None,
+    ) -> None:
+        old = tmp_path / "timing-20200101-120000.log"
+        old.write_bytes(b"important")
+        with (
+            patch(f"nga_tools.timing.{target}", side_effect=error, return_value=None),
+            patch("nga_tools.console.report_warning") as warning,
+        ):
+            assert compress_expired_timing_logs(tmp_path / "timing.log", 7) == 0
+        warning.assert_called_once()
+        assert list(tmp_path.iterdir()) == [old]
+        assert old.read_bytes() == b"important"
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows 符号链接依赖本机权限")
+    def test_rotation_does_not_follow_links(self, tmp_path: Path) -> None:
+        linked = tmp_path / "timing-20200101-120000.log"
+        target = tmp_path / "target"
+        target.write_bytes(b"linked")
+        linked.symlink_to(target)
+        old = tmp_path / "timing-20200101-120001.log"
+        old.write_bytes(b"old")
+        archive = old.with_suffix(".log.gz")
+        archive.symlink_to(target)
+        with patch("nga_tools.console.report_warning"):
+            assert compress_expired_timing_logs(tmp_path / "timing.log", 7) == 0
+        assert not linked.with_suffix(".log.gz").exists()
+        assert old.read_bytes() == b"old"
+        assert archive.is_symlink() and linked.is_symlink()
+        assert target.read_bytes() == b"linked"
 
     def test_new_log_path_uses_numeric_suffix_for_same_second_collision(self) -> None:
         with TemporaryDirectory() as temp_dir_name:
@@ -227,9 +330,12 @@ class TimingLogTest:
             first_path = _new_log_path(base_path, started_at)
             first_path.touch()
             second_path = _new_log_path(base_path, started_at)
+            second_path.with_suffix(".log.gz").touch()
+            third_path = _new_log_path(base_path, started_at)
 
         assert first_path.name == "timing-20260726-123456.log"
         assert second_path.name == "timing-20260726-123456-2.log"
+        assert third_path.name == "timing-20260726-123456-3.log"
 
     def test_timing_log_writes_commit_id_when_available(self) -> None:
         commit_id = "a" * 40

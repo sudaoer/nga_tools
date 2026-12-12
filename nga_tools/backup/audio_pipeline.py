@@ -23,6 +23,7 @@ from nga_tools.backup.processing_state import (
     PendingMediaRetry,
 )
 from nga_tools.console import WarningCategory, report_info, report_progress, report_warning
+from nga_tools.core.nga_attachment import attachment_url_identity
 from nga_tools.core.nga_audio import extract_nga_audio_urls
 from nga_tools.core.download_types import DownloadFileResult
 from nga_tools.timing import record_timing_label, record_timing_metric, time_section
@@ -83,6 +84,28 @@ def _select_pending_audio_retries(
     )
 
 
+def _audio_identity(url: str) -> str:
+    return attachment_url_identity(url) or url
+
+
+def _pending_audio_by_identity(
+    retries: tuple[PendingMediaRetry, ...],
+) -> dict[str, PendingMediaRetry]:
+    pending: dict[str, PendingMediaRetry] = {}
+    for retry in retries:
+        identity = _audio_identity(retry.url)
+        previous = pending.get(identity)
+        if previous is None or (
+            retry.last_attempt_at is not None
+            and (
+                previous.last_attempt_at is None
+                or retry.last_attempt_at > previous.last_attempt_at
+            )
+        ):
+            pending[identity] = retry
+    return pending
+
+
 def pending_audio_retry_is_due(
     tid: int,
     aid: int | None,
@@ -94,7 +117,7 @@ def pending_audio_retry_is_due(
         _select_pending_audio_retries(
             tid,
             aid,
-            retries,
+            tuple(_pending_audio_by_identity(retries).values()),
             now=now,
             force=False,
         ).due
@@ -188,18 +211,18 @@ def maintain_archived_audio(
     record_timing_metric("音频扫描唯一URL数", len(discovered_urls))
 
     attempted_at = datetime.datetime.now(datetime.timezone.utc)
-    pending_urls = {retry.url for retry in snapshot.pending_audio_retries}
-    candidate_urls = discovered_urls | pending_urls
+    pending = _pending_audio_by_identity(snapshot.pending_audio_retries)
+    candidates = {key: retry.url for key, retry in pending.items()}
+    for url in sorted(discovered_urls):
+        candidates.setdefault(_audio_identity(url), url)
     with time_section("音频本地映射校验"):
-        mapped_urls = set(
-            audio_mappings_for_urls(
-                Path(config.get_config().output_dir),
-                candidate_urls,
-            )
+        mapped_urls = audio_mappings_for_urls(
+            Path(config.get_config().output_dir),
+            candidates.values(),
         )
     retained_pending = tuple(
         retry
-        for retry in snapshot.pending_audio_retries
+        for retry in pending.values()
         if retry.url not in mapped_urls
     )
     selection = _select_pending_audio_retries(
@@ -210,7 +233,10 @@ def maintain_archived_audio(
         force=force,
     )
     due_urls = {retry.url for retry in selection.due}
-    new_urls = discovered_urls - pending_urls - mapped_urls
+    new_urls = {
+        url for key, url in candidates.items()
+        if key not in pending and url not in mapped_urls
+    }
     selected_urls = new_urls | due_urls
     tasks: list[AudioDownloadTask] = [
         {"url": url} for url in sorted(selected_urls)
@@ -220,17 +246,27 @@ def maintain_archived_audio(
     record_timing_metric("概率延后音频URL数", len(selection.deferred))
     record_timing_metric("本次新增音频URL数", len(new_urls))
 
+    failed: list[DownloadFileResult] = []
     if tasks:
         report_progress("准备保存帖子音频", completed=0, total=len(tasks))
-    with time_section("音频下载与内容寻址存储"):
-        download_summary = download_audio_tasks(
-            tasks,
-            output_root=Path(config.get_config().output_dir),
-            on_download_progress=_audio_download_progress,
+        with time_section("音频下载与内容寻址存储"):
+            failed = download_audio_tasks(
+                tasks,
+                output_root=Path(config.get_config().output_dir),
+                on_download_progress=_audio_download_progress,
+            )["failed"]
+    for item in failed:
+        failure_kind = item.get("failure_kind", "unexpected_download")
+        record_timing_metric(f"音频下载失败/{failure_kind}", 1)
+        status = f"，HTTP {item['http_status']}" if "http_status" in item else ""
+        report_warning(
+            WarningCategory.AUDIO_DOWNLOAD,
+            f"音频下载失败：{item['url']}（类别：{failure_kind}{status}，"
+            f"详情：{item.get('error', 'unknown')}）",
         )
     retries_after = pending_audio_retries_after_attempt(
         selection.deferred,
-        download_summary["failed"],
+        failed,
         attempted_at=attempted_at,
     )
     record_timing_metric("待重试音频URL数", len(retries_after))
@@ -264,7 +300,7 @@ def maintain_archived_audio(
         scanned_post_versions=len(version_contents),
         discovered_urls=len(discovered_urls),
         attempted_urls=len(tasks),
-        failed_urls=len(download_summary["failed"]),
+        failed_urls=len(failed),
         full_scan=full_scan,
         committed=committed,
     )
